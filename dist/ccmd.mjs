@@ -5207,7 +5207,7 @@ Quick Start:
 `;
 }
 // package.json
-var version = "0.1.0";
+var version = "0.1.1";
 
 // src/version.ts
 var VERSION = version;

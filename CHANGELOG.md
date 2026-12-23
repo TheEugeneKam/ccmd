@@ -2,7 +2,10 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.1.1] - 2026-12-23
+
+### Changed
+- The npm package is named `ccmdx` (`npm install -g ccmdx`), with a matching `ccmdx` command so `npx ccmdx` works. `ccmd` and `cxmd` are unchanged.
 
 ### Fixed
 - `COMMAND_CODE_BASE_URL` ending in `/v1` no longer makes Claude Code request `/v1/v1/messages`.
