@@ -3496,7 +3496,7 @@ describe("package metadata & installer sanity", () => {
     expect(PKG_JSON.engines.node).toBe(">=22");
     expect(PKG_JSON.bin.ccmd).toBe("dist/ccmd.mjs");
     expect(PKG_JSON.bin.cxmd).toBe("dist/cxmd.mjs");
-    expect(PKG_JSON.bin.ccmdx).toBe("dist/ccmd.mjs");
+    expect(PKG_JSON.bin.useccmd).toBe("dist/ccmd.mjs");
     const distVer = spawnSync(NODE_BIN, [DIST_CLI, "--version"], {
       encoding: "utf8",
     });
