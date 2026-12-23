@@ -1,0 +1,269 @@
+name: Release
+
+on:
+  push:
+    tags:
+      - "v*"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: release-${{ github.ref }}
+  cancel-in-progress: false
+
+jobs:
+  build-binaries:
+    name: Build Release Binaries
+    runs-on: ubuntu-latest
+    timeout-minutes: 20
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: ".bun-version"
+      - name: Verify tag matches package.json version
+        if: startsWith(github.ref, 'refs/tags/v')
+        run: |
+          TAG_VER="${GITHUB_REF_NAME#v}"
+          PKG_VER="$(bun -e "console.log(require('./package.json').version)")"
+          if [ "$TAG_VER" != "$PKG_VER" ]; then
+            echo "Tag version ($TAG_VER) does not match package.json version ($PKG_VER)" >&2
+            exit 1
+          fi
+      - run: bun install --frozen-lockfile
+      - run: bun run typecheck
+      - run: bun run build
+      - name: Ensure committed dist artifacts are up to date
+        run: git diff --exit-code dist/ccmd.mjs dist/cxmd.mjs
+      - run: bun test
+      - name: Compile cross-platform binaries
+        run: |
+          mkdir -p dist-bin
+          COMMON="--compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig"
+          bun build src/cli.ts $COMMON --target=bun-darwin-arm64 --outfile dist-bin/ccmd-darwin-arm64
+          bun build src/cli.ts $COMMON --target=bun-darwin-x64-baseline --outfile dist-bin/ccmd-darwin-x64
+          bun build src/cli.ts $COMMON --target=bun-linux-x64-baseline --outfile dist-bin/ccmd-linux-x64
+          bun build src/cli.ts $COMMON --target=bun-linux-arm64 --outfile dist-bin/ccmd-linux-arm64
+          bun build src/cli.ts $COMMON --target=bun-linux-x64-musl-baseline --outfile dist-bin/ccmd-linux-x64-musl
+          bun build src/cli.ts $COMMON --target=bun-linux-arm64-musl --outfile dist-bin/ccmd-linux-arm64-musl
+          bun build src/cli.ts $COMMON --target=bun-windows-x64-baseline --outfile dist-bin/ccmd-windows-x64.exe
+          (cd dist-bin && sha256sum ccmd-* > SHA256SUMS.txt)
+          cat dist-bin/SHA256SUMS.txt
+      - uses: actions/upload-artifact@ea165f8d65b6e75b540449e92b4886f43607fa02 # v4
+        with:
+          name: ccmd-binaries
+          path: dist-bin/*
+
+  smoke-test-binaries:
+    name: Smoke-test binary (${{ matrix.os }})
+    needs: build-binaries
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            asset: ccmd-linux-x64
+          - os: ubuntu-24.04-arm
+            asset: ccmd-linux-arm64
+          - os: macos-latest
+            asset: ccmd-darwin-arm64
+          - os: windows-latest
+            asset: ccmd-windows-x64.exe
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ccmd-binaries
+          path: dist-bin
+      - name: Run binary smoke test (Unix)
+        if: runner.os != 'Windows'
+        run: |
+          BIN="./dist-bin/${{ matrix.asset }}"
+          CXBIN="./dist-bin/cxmd"
+          chmod +x "$BIN"
+          ln -f "$BIN" "$CXBIN"
+          "$BIN" --version | grep -q '^ccmd '
+          "$BIN" --help >/dev/null
+          "$BIN" auth help >/dev/null
+          "$BIN" completions zsh >/dev/null
+          set +e
+          OUT="$(COMMAND_CODE_TOKEN=ci-smoke-token "$BIN" doctor --offline --json)"
+          STATUS=$?
+          set -e
+          if [ "$STATUS" -ne 0 ] && [ "$STATUS" -ne 1 ]; then
+            echo "ccmd doctor crashed with exit $STATUS" >&2
+            exit 1
+          fi
+          printf '%s' "$OUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert any(c["name"]=="token" for c in d["checks"])'
+          if printf '%s' "$OUT" | grep -q 'ci-smoke-token'; then
+            echo "secret leaked in ccmd doctor output" >&2
+            exit 1
+          fi
+          "$CXBIN" --version | grep -q '^cxmd '
+          "$CXBIN" --help >/dev/null
+          CXDRY="$(COMMAND_CODE_TOKEN=ci-smoke-token "$CXBIN" --dry-run --model gpt-5.3-codex)"
+          echo "$CXDRY" | grep -q 'exec codex'
+          if printf '%s' "$CXDRY" | grep -q 'ci-smoke-token'; then
+            echo "secret leaked in cxmd --dry-run output" >&2
+            exit 1
+          fi
+          set +e
+          CXOUT="$(COMMAND_CODE_TOKEN=ci-smoke-token "$CXBIN" doctor --offline --json)"
+          CXSTATUS=$?
+          set -e
+          if [ "$CXSTATUS" -ne 0 ] && [ "$CXSTATUS" -ne 1 ]; then
+            echo "cxmd doctor crashed with exit $CXSTATUS" >&2
+            exit 1
+          fi
+          printf '%s' "$CXOUT" | python3 -c 'import json,sys; d=json.load(sys.stdin); assert d["target"]=="codex"'
+          if printf '%s' "$CXOUT" | grep -q 'ci-smoke-token'; then
+            echo "secret leaked in cxmd doctor output" >&2
+            exit 1
+          fi
+      - name: Run binary smoke test (Windows)
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          $bin = "./dist-bin/${{ matrix.asset }}"
+          $cxbin = "./dist-bin/cxmd.exe"
+          Copy-Item -Force -Path $bin -Destination $cxbin
+          $ver = & $bin --version
+          if ($LASTEXITCODE -ne 0 -or $ver -notmatch '^ccmd ') { throw "ccmd --version failed" }
+          $null = & $bin --help
+          if ($LASTEXITCODE -ne 0) { throw "--help failed" }
+          $null = & $bin auth help
+          if ($LASTEXITCODE -ne 0) { throw "auth help failed" }
+          $null = & $bin completions powershell
+          if ($LASTEXITCODE -ne 0) { throw "completions powershell failed" }
+          $env:COMMAND_CODE_TOKEN = 'ci-smoke-token'
+          $doc = (& $bin doctor --offline --json) -join "`n"
+          if ($LASTEXITCODE -notin @(0, 1)) { throw "ccmd doctor crashed ($LASTEXITCODE)" }
+          if ($doc -match 'ci-smoke-token') { throw "secret leaked in doctor" }
+          $null = $doc | ConvertFrom-Json
+          $cxver = & $cxbin --version
+          if ($LASTEXITCODE -ne 0 -or $cxver -notmatch '^cxmd ') { throw "cxmd --version failed" }
+          $null = & $cxbin --help
+          if ($LASTEXITCODE -ne 0) { throw "cxmd --help failed" }
+          $cxdry = (& $cxbin --dry-run --model gpt-5.3-codex) -join "`n"
+          if ($LASTEXITCODE -ne 0 -or $cxdry -notmatch 'exec codex' -or $cxdry -match 'ci-smoke-token') { throw "cxmd --dry-run failed" }
+          $cxdoc = (& $cxbin doctor --offline --json) -join "`n"
+          if ($LASTEXITCODE -notin @(0, 1)) { throw "cxmd doctor crashed ($LASTEXITCODE)" }
+          if ($cxdoc -match 'ci-smoke-token' -or $cxdoc -notmatch '"target": "codex"') { throw "cxmd doctor failed" }
+          $null = $cxdoc | ConvertFrom-Json
+          $global:LASTEXITCODE = 0
+
+  smoke-test-musl:
+    name: Smoke-test binary (Alpine musl ${{ matrix.arch }})
+    needs: build-binaries
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 15
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - os: ubuntu-latest
+            arch: x64
+            asset: ccmd-linux-x64-musl
+          - os: ubuntu-24.04-arm
+            arch: arm64
+            asset: ccmd-linux-arm64-musl
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ccmd-binaries
+          path: dist-bin
+      - name: Run musl binary smoke test inside Alpine container
+        run: |
+          docker run --rm -v "$PWD/dist-bin:/work:ro" alpine:3.21 sh -eu -c '
+            apk add --no-cache libstdc++ libgcc
+            cp /work/${{ matrix.asset }} /tmp/ccmd
+            chmod +x /tmp/ccmd
+            ln -f /tmp/ccmd /tmp/cxmd
+            /tmp/ccmd --version | grep -q "^ccmd "
+            /tmp/cxmd --version | grep -q "^cxmd "
+            set +e
+            CXOUT="$(COMMAND_CODE_TOKEN=ci-smoke-token /tmp/cxmd doctor --offline --json)"
+            CXSTATUS=$?
+            set -e
+            test "$CXSTATUS" -eq 0 -o "$CXSTATUS" -eq 1
+            echo "$CXOUT" | grep -q "\"target\": \"codex\""
+            if printf "%s" "$CXOUT" | grep -q "ci-smoke-token"; then
+              echo "secret leaked in musl cxmd doctor output" >&2
+              exit 1
+            fi
+          '
+
+  github-release:
+    name: Publish GitHub Release
+    needs: [smoke-test-binaries, smoke-test-musl]
+    if: startsWith(github.ref, 'refs/tags/v')
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: write
+      id-token: write
+      attestations: write
+    steps:
+      - uses: actions/download-artifact@d3f86a106a0bac45b974a628896c90dbdf5c8093 # v4
+        with:
+          name: ccmd-binaries
+          path: dist-bin
+      - name: Attest build provenance
+        uses: actions/attest-build-provenance@e8998f949152b193b063cb0ec769d69d929409be # v2
+        with:
+          subject-path: "dist-bin/ccmd-*"
+      - name: Create or update GitHub Release
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          TAG="${GITHUB_REF_NAME}"
+          PRERELEASE_FLAG=""
+          case "$TAG" in
+            *-*) PRERELEASE_FLAG="--prerelease" ;;
+          esac
+          if gh release view "$TAG" --repo "${GITHUB_REPOSITORY}" >/dev/null 2>&1; then
+            gh release upload "$TAG" dist-bin/* --clobber --repo "${GITHUB_REPOSITORY}"
+          else
+            # shellcheck disable=SC2086
+            gh release create "$TAG" dist-bin/* \
+              --repo "${GITHUB_REPOSITORY}" \
+              --title "$TAG" \
+              --verify-tag \
+              $PRERELEASE_FLAG \
+              --generate-notes
+          fi
+
+  publish-npm:
+    name: Publish to npm (optional)
+    needs: [smoke-test-binaries, smoke-test-musl]
+    if: ${{ startsWith(github.ref, 'refs/tags/v') && vars.ENABLE_NPM_PUBLISH == 'true' }}
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: ".bun-version"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+          registry-url: "https://registry.npmjs.org"
+      - run: bun install --frozen-lockfile
+      - run: npm install -g npm@^11.5.1
+      - name: Publish with appropriate dist-tag
+        run: |
+          DIST_TAG="latest"
+          case "${GITHUB_REF_NAME}" in
+            *-*) DIST_TAG="next" ;;
+          esac
+          npm publish --provenance --access public --tag "$DIST_TAG"

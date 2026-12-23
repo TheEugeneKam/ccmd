@@ -1,0 +1,218 @@
+name: CLI Canary
+
+on:
+  schedule:
+    - cron: "0 6 * * 1"
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  canary-claude:
+    name: Verify against latest Claude Code
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: ".bun-version"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - name: Install latest Claude Code CLI
+        run: npm install -g @anthropic-ai/claude-code@latest
+      - name: Smoke-test ccmd against latest Claude Code
+        env:
+          COMMAND_CODE_TOKEN: canary-dummy-token
+        run: |
+          claude --version
+          node dist/ccmd.mjs --dry-run --model deepseek/deepseek-v4-flash --effort high --zdr
+          OUT="$(node dist/ccmd.mjs doctor --offline --json)"
+          echo "$OUT"
+          echo "$OUT" | grep -q '"ok": true'
+          if printf '%s' "$OUT" | grep -q 'canary-dummy-token'; then
+            echo "secret leaked in canary doctor output" >&2
+            exit 1
+          fi
+          node - <<'EOF'
+          const http = require("node:http");
+          const fs = require("node:fs");
+          const os = require("node:os");
+          const path = require("node:path");
+          const { spawn } = require("node:child_process");
+
+          const tmpCfg = fs.mkdtempSync(path.join(os.tmpdir(), "ccmd-canary-"));
+          const seen = [];
+          const server = http.createServer((req, res) => {
+            const chunks = [];
+            req.on("data", (c) => chunks.push(c));
+            req.on("end", () => {
+              let body = null;
+              try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch {}
+              seen.push({ method: req.method, url: req.url, headers: req.headers, body });
+              if (req.url.startsWith("/provider/v1/models")) {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify({ data: [{ id: "deepseek/deepseek-v4-flash", name: "DeepSeek V4 Flash", context_length: 1000000, supported_endpoints: ["/messages"] }] }));
+                return;
+              }
+              if (req.method === "POST" && req.url.startsWith("/provider/v1/messages")) {
+                res.writeHead(200, { "content-type": "application/json" });
+                res.end(JSON.stringify({ id: "msg_1", type: "message", role: "assistant", model: "deepseek/deepseek-v4-flash", content: [{ type: "text", text: "CLAUDE_CANARY_OK" }], stop_reason: "end_turn", usage: { input_tokens: 1, output_tokens: 1 } }));
+                return;
+              }
+              res.writeHead(404);
+              res.end();
+            });
+          });
+          server.listen(0, "127.0.0.1", () => {
+            const port = server.address().port;
+            const settings = JSON.stringify({ modelPicker: { replaceBuiltInOptions: true, options: [{ model: "deepseek/deepseek-v4-flash", label: "DeepSeek V4 Flash", description: "Command Code", behavesAs: "claude-sonnet-4-6" }] } });
+            const child = spawn(
+              process.execPath,
+              ["dist/ccmd.mjs", "--model", "deepseek/deepseek-v4-flash", "--zdr", "--settings", settings, "-p", "Reply ok", "--no-session-persistence"],
+              {
+                env: {
+                  ...process.env,
+                  CLAUDE_CONFIG_DIR: tmpCfg,
+                  ANTHROPIC_API_KEY: "hostile-ant",
+                  COMMAND_CODE_TOKEN: "canary-dummy-token",
+                  COMMAND_CODE_BASE_URL: `http://127.0.0.1:${port}/provider`,
+                },
+                stdio: ["ignore", "pipe", "pipe"],
+              },
+            );
+            let out = "";
+            child.stdout.on("data", (d) => { out += d; });
+            child.stderr.on("data", (d) => { out += d; });
+            const timer = setTimeout(() => child.kill("SIGTERM"), 60000);
+            child.on("close", (code) => {
+              clearTimeout(timer);
+              server.close();
+              fs.rmSync(tmpCfg, { recursive: true, force: true });
+              if (code !== 0) {
+                console.error(out);
+                process.exit(1);
+              }
+              const hit = seen.find((r) => r.method === "POST" && r.url.startsWith("/provider/v1/messages"));
+              if (!hit || hit.headers.authorization !== "Bearer canary-dummy-token" || hit.headers["x-cmd-zdr"] !== "1" || hit.body?.model !== "deepseek/deepseek-v4-flash") {
+                console.error("unexpected request:", JSON.stringify(seen));
+                process.exit(1);
+              }
+              console.log("Claude canary OK");
+            });
+          });
+          EOF
+
+  canary-codex:
+    name: Verify against latest Codex CLI
+    runs-on: ubuntu-latest
+    timeout-minutes: 15
+    steps:
+      - uses: actions/checkout@11d5960a326750d5838078e36cf38b85af677262 # v4
+        with:
+          persist-credentials: false
+      - uses: oven-sh/setup-bun@0c5077e51419868618aeaa5fe8019c62421857d6 # v2
+        with:
+          bun-version-file: ".bun-version"
+      - uses: actions/setup-node@49933ea5288caeca8642d1e84afbd3f7d6820020 # v4
+        with:
+          node-version: "22"
+      - run: bun install --frozen-lockfile
+      - run: bun run build
+      - name: Install latest Codex CLI
+        run: npm install -g @openai/codex@latest
+      - name: Live mock-server E2E against latest Codex CLI (--strict-config)
+        run: |
+          codex --version
+          OUT="$(COMMAND_CODE_TOKEN=canary-dummy-token node dist/cxmd.mjs doctor --offline --json)"
+          echo "$OUT"
+          echo "$OUT" | grep -q '"target": "codex"'
+          if printf '%s' "$OUT" | grep -q 'canary-dummy-token'; then
+            echo "secret leaked in codex canary doctor output" >&2
+            exit 1
+          fi
+          node - <<'EOF'
+          const http = require("node:http");
+          const fs = require("node:fs");
+          const os = require("node:os");
+          const path = require("node:path");
+          const { spawn } = require("node:child_process");
+
+          const tmpHome = fs.mkdtempSync(path.join(os.tmpdir(), "cxmd-canary-"));
+          const seen = [];
+          const { execFileSync } = require("node:child_process");
+          const bundledOut = JSON.parse(execFileSync("codex", ["debug", "models", "--bundled"], { encoding: "utf8", maxBuffer: 10 * 1024 * 1024 }));
+          const defaultInstr = bundledOut.models.find((m) => m.visibility === "list" && m.base_instructions)?.base_instructions;
+          if (!defaultInstr) { console.error("missing bundled base_instructions"); process.exit(1); }
+          const catalogPath = path.join(tmpHome, "catalog.json");
+          fs.writeFileSync(catalogPath, JSON.stringify({ models: [{ ...bundledOut.models[0], slug: "gpt-5.3-codex", display_name: "GPT-5.3 Codex", description: "Command Code", visibility: "list", priority: 0, base_instructions: defaultInstr, upgrade: null, availability_nux: null }] }), "utf8");
+          const sse = (res, event, data) => res.write(`event: ${event}\ndata: ${JSON.stringify(data)}\n\n`);
+          const server = http.createServer((req, res) => {
+            const chunks = [];
+            req.on("data", (c) => chunks.push(c));
+            req.on("end", () => {
+              let body = null;
+              try { body = JSON.parse(Buffer.concat(chunks).toString("utf8")); } catch {}
+              seen.push({ method: req.method, url: req.url, headers: req.headers, body });
+              if (req.method === "POST" && req.url.startsWith("/provider/v1/responses")) {
+                const now = Math.floor(Date.now() / 1000);
+                const msg = { id: "msg_1", type: "message", status: "completed", role: "assistant", content: [{ type: "output_text", text: "CANARY_OK", annotations: [] }] };
+                res.writeHead(200, { "content-type": "text/event-stream; charset=utf-8" });
+                sse(res, "response.created", { type: "response.created", response: { id: "resp_1", object: "response", created_at: now, status: "in_progress", model: "gpt-5.3-codex", output: [] } });
+                sse(res, "response.output_item.added", { type: "response.output_item.added", output_index: 0, item: { id: "msg_1", type: "message", status: "in_progress", role: "assistant", content: [] } });
+                sse(res, "response.content_part.added", { type: "response.content_part.added", item_id: "msg_1", output_index: 0, content_index: 0, part: { type: "output_text", text: "", annotations: [] } });
+                sse(res, "response.output_text.delta", { type: "response.output_text.delta", item_id: "msg_1", output_index: 0, content_index: 0, delta: "CANARY_OK" });
+                sse(res, "response.output_text.done", { type: "response.output_text.done", item_id: "msg_1", output_index: 0, content_index: 0, text: "CANARY_OK" });
+                sse(res, "response.content_part.done", { type: "response.content_part.done", item_id: "msg_1", output_index: 0, content_index: 0, part: { type: "output_text", text: "CANARY_OK", annotations: [] } });
+                sse(res, "response.output_item.done", { type: "response.output_item.done", output_index: 0, item: msg });
+                sse(res, "response.completed", { type: "response.completed", response: { id: "resp_1", object: "response", created_at: now, status: "completed", model: "gpt-5.3-codex", output: [msg], usage: { input_tokens: 1, output_tokens: 1, total_tokens: 2 } } });
+                res.end();
+                return;
+              }
+              res.writeHead(404);
+              res.end();
+            });
+          });
+          server.listen(0, "127.0.0.1", () => {
+            const port = server.address().port;
+            const child = spawn(
+              process.execPath,
+              ["dist/cxmd.mjs", "--model", "gpt-5.3-codex", "--effort", "high", "--zdr", "exec", "--strict-config", "--ephemeral", "--ignore-user-config", "--skip-git-repo-check", "-s", "read-only", "-c", `model_catalog_json=${JSON.stringify(catalogPath)}`, "Reply ok"],
+              {
+                env: {
+                  ...process.env,
+                  CODEX_HOME: tmpHome,
+                  OPENAI_API_KEY: "hostile-openai",
+                  COMMAND_CODE_TOKEN: "canary-dummy-token",
+                  COMMAND_CODE_BASE_URL: `http://127.0.0.1:${port}/provider`,
+                },
+                stdio: ["ignore", "pipe", "pipe"],
+              },
+            );
+            let out = "";
+            child.stdout.on("data", (d) => { out += d; });
+            child.stderr.on("data", (d) => { out += d; });
+            const timer = setTimeout(() => child.kill("SIGTERM"), 60000);
+            child.on("close", (code) => {
+              clearTimeout(timer);
+              server.close();
+              fs.rmSync(tmpHome, { recursive: true, force: true });
+              if (code !== 0) {
+                console.error(out);
+                process.exit(1);
+              }
+              const hit = seen.find((r) => r.method === "POST" && r.url.startsWith("/provider/v1/responses"));
+              if (!hit || hit.headers.authorization !== "Bearer canary-dummy-token" || hit.headers["x-cmd-zdr"] !== "1" || hit.body?.model !== "gpt-5.3-codex" || hit.body?.reasoning?.effort !== "high" || !out.includes("CANARY_OK")) {
+                console.error("unexpected request/output:", JSON.stringify({ seen, out }));
+                process.exit(1);
+              }
+              console.log("Codex canary OK");
+            });
+          });
+          EOF

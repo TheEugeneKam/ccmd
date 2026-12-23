@@ -1,0 +1,55 @@
+{
+  "name": "ccmd",
+  "version": "0.1.0",
+  "description": "Cross-platform launcher CLI that routes Claude Code (ccmd / ccmd claude) and OpenAI Codex CLI (cxmd / ccmd codex) through a Command Code subscription without modifying ~/.claude or ~/.codex",
+  "type": "module",
+  "license": "MIT",
+  "author": "Eugene Kam",
+  "repository": {
+    "type": "git",
+    "url": "git+https://github.com/TheEugeneKam/ccmd.git"
+  },
+  "homepage": "https://github.com/TheEugeneKam/ccmd#readme",
+  "bugs": {
+    "url": "https://github.com/TheEugeneKam/ccmd/issues"
+  },
+  "keywords": [
+    "claude",
+    "claude-code",
+    "codex",
+    "openai",
+    "cxmd",
+    "command-code",
+    "anthropic",
+    "cli",
+    "launcher",
+    "wrapper"
+  ],
+  "engines": {
+    "node": ">=22"
+  },
+  "bin": {
+    "ccmd": "./dist/ccmd.mjs",
+    "cxmd": "./dist/cxmd.mjs"
+  },
+  "files": [
+    "dist/ccmd.mjs",
+    "dist/cxmd.mjs",
+    "README.md",
+    "LICENSE"
+  ],
+  "dependencies": {},
+  "devDependencies": {
+    "@types/bun": "1.4.4",
+    "@types/node": "^22.0.0",
+    "typescript": "^5.8.0"
+  },
+  "scripts": {
+    "build": "bun run scripts/build.ts",
+    "build:binary": "bun build src/cli.ts --compile --no-compile-autoload-dotenv --no-compile-autoload-bunfig --outfile dist-bin/ccmd",
+    "typecheck": "tsc --noEmit",
+    "test": "bun test",
+    "test:all": "bun run typecheck && bun run build && bun test",
+    "prepublishOnly": "bun run typecheck && bun run build && bun test"
+  }
+}
