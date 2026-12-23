@@ -90,7 +90,9 @@ function parseValueFlag(
   const arg = argv[index] ?? "";
   if (arg === flag) {
     const next = argv[index + 1];
-    if (next === undefined || next.length === 0 || next === "--") {
+    // A following flag means the value was omitted; swallowing it would silently
+    // drop options such as --zdr. Use `--flag=<value>` for values starting with "-".
+    if (next === undefined || next.length === 0 || next.startsWith("-")) {
       return {
         ok: false,
         message: `missing value for ${flag} (use ${flag} ${placeholder} or ${flag}=${placeholder})`,

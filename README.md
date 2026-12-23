@@ -23,17 +23,17 @@ Both installers install `ccmd` and `cxmd`, verify `SHA256SUMS.txt`, and add `~/.
 ### npm / npx (Node >= 22)
 
 ```bash
-npm install -g github:TheEugeneKam/ccmd
+npm install -g ccmdx
 # or run without installing:
-npx github:TheEugeneKam/ccmd --dry-run
+npx ccmdx --dry-run
 ```
 
 ### Bun
 
 ```bash
-bun add -g github:TheEugeneKam/ccmd
+bun add -g ccmdx
 # or run without installing:
-bunx github:TheEugeneKam/ccmd --dry-run
+bunx ccmdx --dry-run
 ```
 
 ## Quick Start

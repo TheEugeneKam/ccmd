@@ -42,31 +42,64 @@ const CLAUDE_NON_INTERACTIVE_SUBCOMMANDS = new Set([
   "upgrade",
 ]);
 
+// Flags that always consume the next argument.
 const CLAUDE_VALUE_FLAGS = new Set([
-  "--model",
-  "--effort",
-  "--debug-file",
-  "--setting-sources",
-  "--append-system-prompt",
-  "--system-prompt",
-  "--fallback-model",
-  "--max-turns",
-  "--max-budget-usd",
-  "--permission-mode",
-  "--add-dir",
-  "--mcp-config",
+  "--agent",
   "--agents",
-  "--plugin-dir",
-  "--betas",
+  "--append-system-prompt",
+  "--append-system-prompt-file",
+  "--autocompact",
+  "--debug-file",
+  "--effort",
+  "--environment",
+  "--fallback-model",
   "--input-format",
+  "--json-schema",
+  "--max-budget-usd",
+  "--max-turns",
+  "--model",
+  "-n",
+  "--name",
   "--output-format",
+  "--permission-mode",
+  "--permission-prompt-tool",
+  "--permission-prompts",
+  "--plugin-dir",
+  "--plugin-url",
+  "--remote-control-session-name-prefix",
+  "--session-id",
+  "--setting-sources",
+  "--settings",
+  "--system-prompt",
+  "--system-prompt-file",
+  "--system-prompt-snapshot",
+]);
+
+// Flags whose value is optional: a following flag is never their value.
+const CLAUDE_OPTIONAL_VALUE_FLAGS = new Set([
+  "-d",
+  "--debug",
+  "--from-pr",
+  "--prompt-suggestions",
+  "--remote-control",
   "-r",
   "--resume",
-  "--session-id",
-  "--from-pr",
-  "--worktree",
+  "--teleport",
   "-w",
-  "--settings",
+  "--worktree",
+]);
+
+// Flags that consume every following argument up to the next flag.
+const CLAUDE_VARIADIC_FLAGS = new Set([
+  "--add-dir",
+  "--allowedTools",
+  "--allowed-tools",
+  "--betas",
+  "--disallowedTools",
+  "--disallowed-tools",
+  "--file",
+  "--mcp-config",
+  "--tools",
 ]);
 
 export interface ClaudeModelPickerOption {
@@ -159,7 +192,8 @@ export function formatContextLength(n: number | undefined): string {
   if (n === undefined || !Number.isFinite(n) || n <= 0) {
     return "-";
   }
-  if (n >= 1_000_000) {
+  // 999_500+ rounds up to 1000k, so show it as 1M.
+  if (n >= 999_500) {
     const millions = Math.round(n / 100_000) / 10;
     return Number.isInteger(millions) ? `${millions}M` : `${millions.toFixed(1)}M`;
   }
@@ -360,6 +394,18 @@ export function shouldInjectClaudeModelPicker(
     }
     if (CLAUDE_VALUE_FLAGS.has(arg)) {
       i += 1;
+      continue;
+    }
+    if (CLAUDE_OPTIONAL_VALUE_FLAGS.has(arg)) {
+      if (!(claudeArgs[i + 1] ?? "-").startsWith("-")) {
+        i += 1;
+      }
+      continue;
+    }
+    if (CLAUDE_VARIADIC_FLAGS.has(arg)) {
+      while (!(claudeArgs[i + 1] ?? "-").startsWith("-")) {
+        i += 1;
+      }
       continue;
     }
     if (arg.startsWith("-")) {

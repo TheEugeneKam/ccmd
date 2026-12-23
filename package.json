@@ -1,5 +1,5 @@
 {
-  "name": "ccmd",
+  "name": "ccmdx",
   "version": "0.1.0",
   "description": "Cross-platform launcher CLI that routes Claude Code (ccmd / ccmd claude) and OpenAI Codex CLI (cxmd / ccmd codex) through a Command Code subscription without modifying ~/.claude or ~/.codex",
   "type": "module",
@@ -29,8 +29,9 @@
     "node": ">=22"
   },
   "bin": {
-    "ccmd": "./dist/ccmd.mjs",
-    "cxmd": "./dist/cxmd.mjs"
+    "ccmd": "dist/ccmd.mjs",
+    "cxmd": "dist/cxmd.mjs",
+    "ccmdx": "dist/ccmd.mjs"
   },
   "files": [
     "dist/ccmd.mjs",

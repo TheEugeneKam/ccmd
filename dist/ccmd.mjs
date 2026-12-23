@@ -304,6 +304,20 @@ function resolveBaseUrl(env = process.env, platform = process.platform) {
   }
   return DEFAULT_BASE_URL;
 }
+function buildClaudeBaseUrl(baseUrl) {
+  let parsed;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return baseUrl;
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  if (!cleanPath.endsWith("/v1")) {
+    return baseUrl;
+  }
+  parsed.pathname = cleanPath.slice(0, -"/v1".length);
+  return parsed.toString().replace(/\/+$/, "");
+}
 function shellQuote(value) {
   if (value.length === 0) {
     return "''";
@@ -314,8 +328,8 @@ function shellQuote(value) {
   return `'${value.replace(/'/g, "'\\''")}'`;
 }
 function isClaudeModelId(modelId) {
-  const lower = modelId.trim().toLowerCase();
-  if (lower === "fable" || lower === "opus" || lower === "sonnet" || lower === "haiku" || lower === "opusplan" || lower === "default") {
+  const lower = modelId.trim().toLowerCase().replace(/\[1m\]$/, "");
+  if (lower === "best" || lower === "fable" || lower === "opus" || lower === "sonnet" || lower === "haiku" || lower === "opusplan" || lower === "default") {
     return true;
   }
   return lower.startsWith("claude-") || lower.startsWith("anthropic/claude-");
@@ -580,7 +594,7 @@ function buildChildEnv(parentEnv, options) {
   for (const key of UNSET_CHILD_ENV_VARS) {
     deleteEnvKeyCaseAware(childEnv, key, platform);
   }
-  setEnvCaseAware(childEnv, "ANTHROPIC_BASE_URL", options.baseUrl, platform);
+  setEnvCaseAware(childEnv, "ANTHROPIC_BASE_URL", buildClaudeBaseUrl(options.baseUrl), platform);
   setEnvCaseAware(childEnv, "ANTHROPIC_AUTH_TOKEN", options.token, platform);
   const secureStorageDir = resolveClaudeSecureStorageDir(parentEnv, platform, options.homeDir);
   if (secureStorageDir !== null) {
@@ -657,7 +671,7 @@ function formatDryRun(options) {
   const lines = [
     "# ccmd dry-run (no command executed)",
     `# token source: ${stripControlChars(options.tokenSource)}`,
-    `ANTHROPIC_BASE_URL=${shellQuote(redactUrlCredentials(options.baseUrl))}`,
+    `ANTHROPIC_BASE_URL=${shellQuote(redactUrlCredentials(buildClaudeBaseUrl(options.baseUrl)))}`,
     "ANTHROPIC_AUTH_TOKEN='<redacted>'",
     `unset ${UNSET_CHILD_ENV_VARS.join(" ")}`
   ];
@@ -873,30 +887,58 @@ var CLAUDE_NON_INTERACTIVE_SUBCOMMANDS = new Set([
   "upgrade"
 ]);
 var CLAUDE_VALUE_FLAGS = new Set([
-  "--model",
-  "--effort",
-  "--debug-file",
-  "--setting-sources",
-  "--append-system-prompt",
-  "--system-prompt",
-  "--fallback-model",
-  "--max-turns",
-  "--max-budget-usd",
-  "--permission-mode",
-  "--add-dir",
-  "--mcp-config",
+  "--agent",
   "--agents",
-  "--plugin-dir",
-  "--betas",
+  "--append-system-prompt",
+  "--append-system-prompt-file",
+  "--autocompact",
+  "--debug-file",
+  "--effort",
+  "--environment",
+  "--fallback-model",
   "--input-format",
+  "--json-schema",
+  "--max-budget-usd",
+  "--max-turns",
+  "--model",
+  "-n",
+  "--name",
   "--output-format",
+  "--permission-mode",
+  "--permission-prompt-tool",
+  "--permission-prompts",
+  "--plugin-dir",
+  "--plugin-url",
+  "--remote-control-session-name-prefix",
+  "--session-id",
+  "--setting-sources",
+  "--settings",
+  "--system-prompt",
+  "--system-prompt-file",
+  "--system-prompt-snapshot"
+]);
+var CLAUDE_OPTIONAL_VALUE_FLAGS = new Set([
+  "-d",
+  "--debug",
+  "--from-pr",
+  "--prompt-suggestions",
+  "--remote-control",
   "-r",
   "--resume",
-  "--session-id",
-  "--from-pr",
-  "--worktree",
+  "--teleport",
   "-w",
-  "--settings"
+  "--worktree"
+]);
+var CLAUDE_VARIADIC_FLAGS = new Set([
+  "--add-dir",
+  "--allowedTools",
+  "--allowed-tools",
+  "--betas",
+  "--disallowedTools",
+  "--disallowed-tools",
+  "--file",
+  "--mcp-config",
+  "--tools"
 ]);
 function formatModelsUsage(program = "ccmd") {
   const isCxmd = program === "cxmd";
@@ -946,7 +988,7 @@ function formatContextLength(n) {
   if (n === undefined || !Number.isFinite(n) || n <= 0) {
     return "-";
   }
-  if (n >= 1e6) {
+  if (n >= 999500) {
     const millions = Math.round(n / 1e5) / 10;
     return Number.isInteger(millions) ? `${millions}M` : `${millions.toFixed(1)}M`;
   }
@@ -1081,6 +1123,18 @@ function shouldInjectClaudeModelPicker(claudeArgs, options) {
     }
     if (CLAUDE_VALUE_FLAGS.has(arg)) {
       i += 1;
+      continue;
+    }
+    if (CLAUDE_OPTIONAL_VALUE_FLAGS.has(arg)) {
+      if (!(claudeArgs[i + 1] ?? "-").startsWith("-")) {
+        i += 1;
+      }
+      continue;
+    }
+    if (CLAUDE_VARIADIC_FLAGS.has(arg)) {
+      while (!(claudeArgs[i + 1] ?? "-").startsWith("-")) {
+        i += 1;
+      }
       continue;
     }
     if (arg.startsWith("-")) {
@@ -3246,7 +3300,7 @@ function parseValueFlag(argv, index, flag, placeholder = "<id>") {
   const arg = argv[index] ?? "";
   if (arg === flag) {
     const next = argv[index + 1];
-    if (next === undefined || next.length === 0 || next === "--") {
+    if (next === undefined || next.length === 0 || next.startsWith("-")) {
       return {
         ok: false,
         message: `missing value for ${flag} (use ${flag} ${placeholder} or ${flag}=${placeholder})`
@@ -4285,16 +4339,23 @@ _ccmd() {
       fi
       ;;
     models)
+      shift words; (( CURRENT-- ))
       _arguments '--claude[Show /messages models]' '--codex[Show /responses models]' '--all[Show all models]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
       ;;
     doctor)
+      shift words; (( CURRENT-- ))
       _arguments '--claude[Check Claude Code]' '--codex[Check Codex CLI]' '--offline[Skip provider check]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
       ;;
     completions)
       _values 'shell' bash zsh fish powershell pwsh --help -h
       ;;
     codex)
+      shift words; (( CURRENT-- ))
       _arguments -s : $codex_opts
+      ;;
+    claude)
+      shift words; (( CURRENT-- ))
+      _arguments -s : $opts
       ;;
     *)
       _arguments -s : $opts
@@ -4341,9 +4402,11 @@ _cxmd() {
       fi
       ;;
     models)
+      shift words; (( CURRENT-- ))
       _arguments '--codex[Show /responses models]' '--claude[Show /messages models]' '--all[Show all models]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
       ;;
     doctor)
+      shift words; (( CURRENT-- ))
       _arguments '--codex[Check Codex CLI]' '--claude[Check Claude Code]' '--offline[Skip provider check]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
       ;;
     completions)
@@ -4762,7 +4825,7 @@ async function runDoctorCommand(options) {
     checks.push({
       name: "token",
       status: "ok",
-      detail: `configured (${stripControlChars(resolved.source)}, sha256:${fp})`
+      detail: `configured (${stripControlChars(resolved.source)}, sha256:${fp}; presence only, not validated)`
     });
   }
   if (target === "codex") {

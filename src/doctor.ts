@@ -341,7 +341,9 @@ export async function runDoctorCommand(options: RunDoctorOptions): Promise<numbe
     checks.push({
       name: "token",
       status: "ok",
-      detail: `configured (${stripControlChars(resolved.source)}, sha256:${fp})`,
+      // The provider's model list is public, so a reachable provider does not
+      // prove that this token is accepted.
+      detail: `configured (${stripControlChars(resolved.source)}, sha256:${fp}; presence only, not validated)`,
     });
   }
 

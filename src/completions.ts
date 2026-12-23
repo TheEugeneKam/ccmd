@@ -195,16 +195,23 @@ _ccmd() {
       fi
       ;;
     models)
+      shift words; (( CURRENT-- ))
       _arguments '--claude[Show /messages models]' '--codex[Show /responses models]' '--all[Show all models]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
       ;;
     doctor)
+      shift words; (( CURRENT-- ))
       _arguments '--claude[Check Claude Code]' '--codex[Check Codex CLI]' '--offline[Skip provider check]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
       ;;
     completions)
       _values 'shell' bash zsh fish powershell pwsh --help -h
       ;;
     codex)
+      shift words; (( CURRENT-- ))
       _arguments -s : $codex_opts
+      ;;
+    claude)
+      shift words; (( CURRENT-- ))
+      _arguments -s : $opts
       ;;
     *)
       _arguments -s : $opts
@@ -251,9 +258,11 @@ _cxmd() {
       fi
       ;;
     models)
+      shift words; (( CURRENT-- ))
       _arguments '--codex[Show /responses models]' '--claude[Show /messages models]' '--all[Show all models]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
       ;;
     doctor)
+      shift words; (( CURRENT-- ))
       _arguments '--codex[Check Codex CLI]' '--claude[Check Claude Code]' '--offline[Skip provider check]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
       ;;
     completions)

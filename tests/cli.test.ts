@@ -33,6 +33,7 @@ import {
   DEFAULT_BASE_URL,
   UNSET_CHILD_ENV_VARS,
   buildChildEnv,
+  buildClaudeBaseUrl,
   buildWindowsCmdSpawn,
   checkBunDotenvGuard,
   escapeWinCmdArg,
@@ -611,6 +612,25 @@ describe("parseArgs", () => {
       if (res.kind === "error") {
         expect(res.exitCode).toBe(2);
       }
+    }
+    // A following flag is never swallowed as the value (would silently drop --zdr).
+    for (const flag of ["--model", "--haiku", "--subagent"]) {
+      for (const next of ["--zdr", "--dry-run", "-p"]) {
+        const res = parseArgs([flag, next]);
+        expect(res.kind).toBe("error");
+        if (res.kind === "error") {
+          expect(res.message).toContain(`missing value for ${flag}`);
+        }
+      }
+    }
+    for (const flag of ["--model", "--subagent", "--review-model"]) {
+      expect(parseArgs([flag, "--zdr"], { program: "cxmd" }).kind).toBe("error");
+    }
+    const dashed = parseArgs(["--model=-odd-id", "--zdr"]);
+    expect(dashed.kind).toBe("run");
+    if (dashed.kind === "run") {
+      expect(dashed.model).toBe("-odd-id");
+      expect(dashed.zdr).toBe(true);
     }
     const ctxMissing = parseArgs(["--context-window"]);
     expect(ctxMissing.kind).toBe("error");
@@ -1445,6 +1465,19 @@ describe("env isolation, model tiers, URL/header hygiene, and golden fixtures", 
     expect(isClaudeModelId("anthropic/claude-opus-4")).toBe(true);
     expect(isClaudeModelId("fable")).toBe(true);
     expect(isClaudeModelId("deepseek/deepseek-v4-flash")).toBe(false);
+    expect(isClaudeModelId("deepseek/deepseek-v4-flash[1m]")).toBe(false);
+
+    // Aliases Claude Code resolves itself must not be pinned as literal model IDs.
+    for (const alias of ["best", "opus[1m]", "sonnet[1m]", "OpusPlan[1M]", "fable[1m]"]) {
+      expect(isClaudeModelId(alias)).toBe(true);
+      const tiers = resolveModelTiers({
+        model: alias,
+        haikuModel: null,
+        subagentModel: null,
+        pinTiers: false,
+      });
+      expect(Object.values(tiers).every((v) => v === null)).toBe(true);
+    }
 
     expect(
       resolveModelTiers({
@@ -1651,6 +1684,27 @@ describe("env isolation, model tiers, URL/header hygiene, and golden fixtures", 
       "CLAUDE_SECURESTORAGE_CONFIG_DIR=/home/alice/.local/state/ccmd/claude-secure-storage",
     );
     expect(isolatedDry).not.toContain("# (inherited)");
+  });
+
+  test("buildClaudeBaseUrl strips a trailing /v1 for the child env and dry-run", () => {
+    for (const [input, expected] of [
+      ["https://api.commandcode.ai/provider", "https://api.commandcode.ai/provider"],
+      ["https://api.commandcode.ai/provider/", "https://api.commandcode.ai/provider/"],
+      ["https://api.commandcode.ai/provider/v1", "https://api.commandcode.ai/provider"],
+      ["https://api.commandcode.ai/provider/v1/", "https://api.commandcode.ai/provider"],
+      ["http://127.0.0.1:8080/v1", "http://127.0.0.1:8080"],
+      ["https://v1", "https://v1"],
+      ["https://proxy.example/api-v1", "https://proxy.example/api-v1"],
+      ["not a url/v1", "not a url/v1"],
+    ] as const) {
+      expect(buildClaudeBaseUrl(input)).toBe(expected);
+    }
+    const baseUrl = "https://proxy.example/provider/v1";
+    const env = buildChildEnv({}, { baseUrl, token: "t", model: null, platform: "linux" });
+    expect(env.ANTHROPIC_BASE_URL).toBe("https://proxy.example/provider");
+    expect(
+      formatDryRun({ tokenSource: "env:X", baseUrl, model: null, claudeArgs: [] }),
+    ).toContain("ANTHROPIC_BASE_URL=https://proxy.example/provider\n");
   });
 
   test("resolveClaudeSecureStorageDir isolates POSIX/Windows paths and respects caller override", () => {
@@ -2069,6 +2123,40 @@ describe("models helper", () => {
     expect(out.join("")).not.toContain("openai/gpt-5");
   });
 
+  test("formatContextLength never renders 1000k", () => {
+    expect(
+      [undefined, 0, 999, 200_000, 999_499, 999_500, 1_000_000, 1_048_576, 1_500_000].map(
+        formatContextLength,
+      ),
+    ).toEqual(["-", "-", "999", "200k", "999k", "1M", "1M", "1M", "1.5M"]);
+  });
+
+  test("Claude /model picker gating follows optional, variadic, and named flag values", () => {
+    const tty = { env: {}, stdinIsTTY: true, stdoutIsTTY: true };
+    for (const args of [
+      ["--resume", "--settings", "x.json"],
+      ["-r", "-p", "hi"],
+      ["-w", "--settings", "x.json"],
+      ["--worktree", "--print"],
+      ["--from-pr", "--print"],
+      ["-w", "feature", "mcp"],
+      ["--allowedTools", "Bash", "Edit", "--print"],
+    ]) {
+      expect(shouldInjectClaudeModelPicker(args, tty)).toBe(false);
+    }
+    // Values that happen to match a subcommand name are still values.
+    for (const args of [
+      ["-n", "auth"],
+      ["--name", "doctor"],
+      ["--agent", "install"],
+      ["--resume", "update"],
+      ["--resume"],
+      ["--add-dir", "../a", "plugin"],
+    ]) {
+      expect(shouldInjectClaudeModelPicker(args, tty)).toBe(true);
+    }
+  });
+
   test("Claude /model picker helper orders flagship Claude + non-Claude models, enforces caps, and fails open", async () => {
     expect(isModelPickerDisabled({})).toBe(false);
     expect(isModelPickerDisabled({ CCMD_NO_MODEL_PICKER: "1" })).toBe(true);
@@ -2417,7 +2505,7 @@ describe("doctor and completions helpers", () => {
     };
     expect(report.baseUrl).toBe("http://insecure.example/provider");
     expect(report.checks.find((c) => c.name === "token")?.detail).toContain(
-      `sha256:${expectedFp}`,
+      `sha256:${expectedFp}; presence only, not validated`,
     );
     expect(report.checks.find((c) => c.name === "claude")?.status).toBe("warn");
     expect(report.checks.find((c) => c.name === "environment")?.status).toBe("warn");
@@ -2577,6 +2665,14 @@ describe("doctor and completions helpers", () => {
     expect(zsh).toContain("codex:");
     expect(zsh).toContain("ultra persistent");
     expect(zsh).not.toContain("efforts=");
+    // _arguments stops at the subcommand word unless it is shifted off first.
+    for (const sub of ["models", "doctor", "codex", "claude"]) {
+      const branches = zsh.split(`\n    ${sub})\n`).slice(1);
+      expect(branches.length).toBeGreaterThan(0);
+      for (const branch of branches) {
+        expect(branch.startsWith("      shift words; (( CURRENT-- ))\n      _arguments ")).toBe(true);
+      }
+    }
     const fish = generateCompletions("fish");
     expect(fish).toContain("complete -c ccmd");
     expect(fish).toContain("complete -c cxmd");
@@ -3398,8 +3494,9 @@ describe("dist/ccmd.mjs integration (Bun & Node)", () => {
 describe("package metadata & installer sanity", () => {
   test("package.json targets Node >= 22, exposes ccmd & cxmd, and dist versions match", () => {
     expect(PKG_JSON.engines.node).toBe(">=22");
-    expect(PKG_JSON.bin.ccmd).toBe("./dist/ccmd.mjs");
-    expect(PKG_JSON.bin.cxmd).toBe("./dist/cxmd.mjs");
+    expect(PKG_JSON.bin.ccmd).toBe("dist/ccmd.mjs");
+    expect(PKG_JSON.bin.cxmd).toBe("dist/cxmd.mjs");
+    expect(PKG_JSON.bin.ccmdx).toBe("dist/ccmd.mjs");
     const distVer = spawnSync(NODE_BIN, [DIST_CLI, "--version"], {
       encoding: "utf8",
     });

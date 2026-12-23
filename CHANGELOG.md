@@ -2,6 +2,17 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Fixed
+- `COMMAND_CODE_BASE_URL` ending in `/v1` no longer makes Claude Code request `/v1/v1/messages`.
+- `--model`, `--haiku`, `--subagent`, and `--review-model` report a missing value instead of consuming the next flag (e.g. `--model --zdr` silently dropped `--zdr`). Use `--model=<id>` for values starting with `-`.
+- `best` and `[1m]` aliases such as `opus[1m]` are treated as Claude models, so tiers are no longer pinned to an unresolvable literal alias.
+- `/model` picker injection respects `--settings` / `-p` after optional-value flags (`--resume`, `--worktree`, `--from-pr`) and is no longer skipped when a flag value matches a subcommand name (e.g. `-n auth`).
+- Zsh completions offer flags after `claude`, `codex`, `models`, and `doctor`.
+- `doctor` states that the token is only checked for presence, not validated.
+- Context sizes just under 1M display as `1M` instead of `1000k`.
+
 ## [0.1.0] - 2026-12-22
 
 Initial release.

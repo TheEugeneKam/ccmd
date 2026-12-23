@@ -357,6 +357,26 @@ export function resolveBaseUrl(
   return DEFAULT_BASE_URL;
 }
 
+/**
+ * Claude Code appends `/v1/messages` to ANTHROPIC_BASE_URL itself, so a base URL
+ * that already ends in `/v1` (accepted by `models`, `doctor`, and Codex) must
+ * have that segment removed to avoid requesting `/v1/v1/messages`.
+ */
+export function buildClaudeBaseUrl(baseUrl: string): string {
+  let parsed: URL;
+  try {
+    parsed = new URL(baseUrl);
+  } catch {
+    return baseUrl;
+  }
+  const cleanPath = parsed.pathname.replace(/\/+$/, "");
+  if (!cleanPath.endsWith("/v1")) {
+    return baseUrl;
+  }
+  parsed.pathname = cleanPath.slice(0, -"/v1".length);
+  return parsed.toString().replace(/\/+$/, "");
+}
+
 export function shellQuote(value: string): string {
   if (value.length === 0) {
     return "''";
@@ -368,8 +388,10 @@ export function shellQuote(value: string): string {
 }
 
 export function isClaudeModelId(modelId: string): boolean {
-  const lower = modelId.trim().toLowerCase();
+  // Claude Code accepts a `[1m]` suffix on both aliases and full model IDs.
+  const lower = modelId.trim().toLowerCase().replace(/\[1m\]$/, "");
   if (
+    lower === "best" ||
     lower === "fable" ||
     lower === "opus" ||
     lower === "sonnet" ||
@@ -782,7 +804,7 @@ export function buildChildEnv(
     deleteEnvKeyCaseAware(childEnv, key, platform);
   }
 
-  setEnvCaseAware(childEnv, "ANTHROPIC_BASE_URL", options.baseUrl, platform);
+  setEnvCaseAware(childEnv, "ANTHROPIC_BASE_URL", buildClaudeBaseUrl(options.baseUrl), platform);
   setEnvCaseAware(childEnv, "ANTHROPIC_AUTH_TOKEN", options.token, platform);
 
   const secureStorageDir = resolveClaudeSecureStorageDir(
@@ -930,7 +952,7 @@ export function formatDryRun(options: FormatDryRunOptions): string {
   const lines: string[] = [
     "# ccmd dry-run (no command executed)",
     `# token source: ${stripControlChars(options.tokenSource)}`,
-    `ANTHROPIC_BASE_URL=${shellQuote(redactUrlCredentials(options.baseUrl))}`,
+    `ANTHROPIC_BASE_URL=${shellQuote(redactUrlCredentials(buildClaudeBaseUrl(options.baseUrl)))}`,
     "ANTHROPIC_AUTH_TOKEN='<redacted>'",
     `unset ${UNSET_CHILD_ENV_VARS.join(" ")}`,
   ];
