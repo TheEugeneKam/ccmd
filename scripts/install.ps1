@@ -92,6 +92,7 @@ try {
     if ($Repo -notmatch '^[A-Za-z0-9._-]+/[A-Za-z0-9._-]+$' -or $Repo.Contains('..')) {
         throw "Invalid -Repo value '$Repo' (expected owner/name)"
     }
+    if ($Version -eq 'latest') { $Version = '' }
     if (-not [string]::IsNullOrEmpty($Version)) {
         if ($Version -notmatch '^v?[A-Za-z0-9._+-]+$' -or $Version.Contains('..')) {
             throw "Invalid -Version value '$Version'"
@@ -104,9 +105,9 @@ try {
     $arch = $env:PROCESSOR_ARCHITECTURE
     $archW = $env:PROCESSOR_ARCHITEW6432
     if ($arch -eq 'ARM64' -or $archW -eq 'ARM64') {
-        Write-Host "Note: Native Windows ARM64 binary is not published yet; installing x64 build (runs under emulation). Alternatively use: npx github:$Repo"
+        Write-Host "Note: Native Windows ARM64 binary is not published yet; installing x64 build (runs under emulation). Alternatively use: npm install -g useccmd"
     } elseif ($arch -eq 'x86' -and -not $archW) {
-        throw "Unsupported 32-bit x86 Windows architecture; use 'npx github:$Repo' instead."
+        throw "Unsupported 32-bit x86 Windows architecture; use 'npm install -g useccmd' instead."
     }
 
     $asset = 'ccmd-windows-x64.exe'
@@ -127,7 +128,7 @@ try {
     $destExe = Join-Path $InstallDir 'ccmd.exe'
     $destCxExe = Join-Path $InstallDir 'cxmd.exe'
     $backupId = [Guid]::NewGuid().ToString('N')
-    $stagedExe = Join-Path $InstallDir "ccmd.exe.new-$backupId"
+    $stagedExe = Join-Path $InstallDir "ccmd.new-$backupId.exe"
     $backupExe = "$destExe.old-$backupId"
     $backupCxExe = "$destCxExe.old-$backupId"
     $movedMain = $false
@@ -281,7 +282,8 @@ try {
                 $regKey.SetValue('Path', $nextUserPath, [Microsoft.Win32.RegistryValueKind]::ExpandString)
                 # Trigger WM_SETTINGCHANGE broadcast for new terminals without retyping Path.
                 [Environment]::SetEnvironmentVariable('CCMD_PATH_BROADCAST', '1', 'User')
-                [Environment]::SetEnvironmentVariable('CCMD_PATH_BROADCAST', $null, 'User')
+                # [NullString]: PowerShell passes $null as '', which .NET 9+ stores instead of deleting.
+                [Environment]::SetEnvironmentVariable('CCMD_PATH_BROADCAST', [NullString]::Value, 'User')
 
                 if (-not $onSessionPath) {
                     $env:Path = if ([string]::IsNullOrEmpty($env:Path)) { $InstallDir } else { "$InstallDir;$env:Path" }
