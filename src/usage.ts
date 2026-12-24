@@ -11,8 +11,8 @@ Usage:
   ccmd completions <bash|zsh|fish|powershell|pwsh>
 
 Launch Claude Code (\`ccmd\` / \`ccmd claude\`) or OpenAI Codex CLI (\`cxmd\` /
-\`ccmd codex\`) routed through a Command Code subscription without modifying
-~/.claude or ~/.codex.
+\`ccmd codex\`) routed through a Command Code subscription. ccmd itself does not
+edit ~/.claude or ~/.codex.
 
 Note: ccmd stops parsing its own flags at the first upstream argument, so
 place ccmd options before Claude/Codex arguments. A leading \`--\` is stripped;
@@ -36,6 +36,7 @@ Subcommands:
 Claude Code Options:
   --model <id>     Set ANTHROPIC_MODEL for this run. Non-Claude model IDs
                    automatically pin all model tiers and subagents to <id>.
+                   \`default\` means Claude Code's own default model.
   --model=<id>     Same as --model <id>.
   --haiku <id>     Override ANTHROPIC_DEFAULT_HAIKU_MODEL for this run.
   --haiku=<id>     Same as --haiku <id>.
@@ -46,6 +47,9 @@ Claude Code Options:
   --context-window <size>
                    Explicitly set CLAUDE_CODE_MAX_CONTEXT_TOKENS (e.g., 200k,
                    1m, 1000000). Opt-in; also via COMMAND_CODE_MAX_CONTEXT_TOKENS.
+                   Use it for non-Claude models whose window is not 200k.
+                   Claude Code ignores it for the Claude models it knows
+                   unless DISABLE_COMPACT is set.
   --context-window=<size>
                    Same as --context-window <size>.
   --effort <level> Set CLAUDE_CODE_EFFORT_LEVEL (low, medium, high, xhigh, max).
@@ -73,7 +77,9 @@ Environment & Host Isolation (Claude Code):
                           when --zdr or CMD_ZDR=1 is set.
   CLAUDE_CODE_MAX_CONTEXT_TOKENS
                           Set only when --context-window or
-                          COMMAND_CODE_MAX_CONTEXT_TOKENS is specified.
+                          COMMAND_CODE_MAX_CONTEXT_TOKENS is specified, or to
+                          200000 in interactive sessions with xhigh effort
+                          (unless DISABLE_COMPACT is set).
   CLAUDE_CODE_AUTO_COMPACT_WINDOW
                           Set to min(maxContextTokens, 1000000) when >= 100k
                           and unset in the caller environment.

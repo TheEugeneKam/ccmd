@@ -1156,7 +1156,7 @@ describe("resolveToken, storeToken, and clearToken", () => {
         return { status: 0, stdout: "" };
       },
     });
-    expect(headlessRes).toEqual({ ok: true, source: "pass(headless/ccmd)" });
+    expect(headlessRes).toMatchObject({ ok: true, source: "pass(headless/ccmd)" });
 
     // passEntry rejects flags, traversal, absolute paths, and control chars
     expect(isValidPassEntry("ccmd/token")).toBe(true);
@@ -2393,7 +2393,7 @@ describe("doctor and completions helpers", () => {
       JSON.stringify({ apiKeyHelper: "/bin/key", env: { ANTHROPIC_BASE_URL: "https://x" } }),
       "utf8",
     );
-    expect(scanClaudeSettingsConflicts(fakeHome, fakeCwd).length).toBe(1);
+    expect(scanClaudeSettingsConflicts(fakeHome, fakeCwd, {}).length).toBe(1);
     // Respects CLAUDE_CONFIG_DIR
     const customCfg = path.join(TMP_DIR, "claude-cfg-dir");
     fs.mkdirSync(customCfg, { recursive: true });

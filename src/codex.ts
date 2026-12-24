@@ -5,12 +5,12 @@ import path from "node:path";
 import {
   buildWindowsCmdSpawn,
   deleteEnvKeyCaseAware,
+  fetchJson,
   getEnvValue,
   isExecutableFile,
   isWindowsBatchFile,
   isZdrHeaderValueTruthy,
   parseCustomHeaderLines,
-  readJsonBounded,
   redactUrlCredentials,
   resolveExecutable,
   setEnvCaseAware,
@@ -348,6 +348,15 @@ export function buildCodexConfigArgs(options: CodexConfigArgsOptions): string[] 
     );
   }
 
+  // Codex passes its whole environment to shell tools, so blank ccmd's secrets there.
+  // `set` keys merge with the user's policy; `exclude`/`filters` would replace theirs.
+  for (const envVar of [
+    CODEX_API_KEY_ENV,
+    ...options.headers.envHeaders.map((hdr) => hdr.envVar),
+  ]) {
+    args.push("-c", `shell_environment_policy.set.${envVar}=""`);
+  }
+
   if (options.model !== null) {
     args.push("-c", `model=${tomlBasicString(options.model)}`);
   }
@@ -448,7 +457,7 @@ export function formatCodexDryRun(options: FormatCodexDryRunOptions): string {
     headerLine,
     `# token source: ${stripControlChars(options.tokenSource)}`,
     `${CODEX_API_KEY_ENV}='<redacted>'`,
-    `unset ${UNSET_CODEX_CHILD_ENV_VARS.join(" ")}`,
+    `unset ${[...UNSET_CODEX_CHILD_ENV_VARS, ...TOKEN_ENV_VARS, "COMMAND_CODE_CUSTOM_HEADERS"].join(" ")}`,
   ];
   if (options.modelCatalogNote) {
     lines.push(
@@ -723,7 +732,9 @@ function scanCodexTomlFiles(
           key === "model_catalog_json" ||
           key === "model_providers" ||
           key === "profiles" ||
+          key === `model_providers.${CODEX_PROVIDER_ID}` ||
           key.startsWith(`model_providers.${CODEX_PROVIDER_ID}.`) ||
+          key === "model_providers.command_code" ||
           key.startsWith("model_providers.command_code.") ||
           key.startsWith("profiles.")
         ) {
@@ -1350,32 +1361,19 @@ export async function prepareCodexModelCatalogFile(options: {
         signal: bundledAbort.signal,
       });
 
-  const fetchPromise = (async (): Promise<ProviderModel[] | null> => {
-    try {
-      const response = await fetchFn(url, {
-        method: "GET",
-        headers,
-        redirect: "error",
-        signal: AbortSignal.timeout(options.timeoutMs ?? CODEX_MODEL_CATALOG_TIMEOUT_MS),
-      });
-      if (!response.ok) {
-        return null;
-      }
-      const payload = await readJsonBounded(response);
-      if (
-        typeof payload === "object" &&
-        payload !== null &&
-        Array.isArray((payload as { data?: unknown }).data)
-      ) {
-        return (payload as { data: ProviderModel[] }).data;
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  })();
-
-  const data = await fetchPromise;
+  const result = await fetchJson({
+    url,
+    headers,
+    timeoutMs: options.timeoutMs ?? CODEX_MODEL_CATALOG_TIMEOUT_MS,
+    fetchFn,
+  });
+  const payload = result.kind === "ok" ? result.payload : null;
+  const data =
+    typeof payload === "object" &&
+    payload !== null &&
+    Array.isArray((payload as { data?: unknown }).data)
+      ? ((payload as { data: ProviderModel[] }).data)
+      : null;
   if (data === null) {
     bundledAbort.abort();
     await bundledPromise;
@@ -1438,8 +1436,8 @@ Usage:
   cxmd completions <bash|zsh|fish|powershell|pwsh>
 
 Launch OpenAI Codex CLI routed through Command Code's /v1/responses endpoint
-purely via in-memory \`-c\` overrides without modifying ~/.codex/config.toml or
-~/.codex/auth.json. Equivalent to \`ccmd codex\`.
+purely via in-memory \`-c\` overrides. cxmd itself does not edit ~/.codex/config.toml
+or ~/.codex/auth.json. Equivalent to \`ccmd codex\`.
 
 Note: cxmd stops parsing its own flags at the first Codex argument, so place
 cxmd options before Codex subcommands or flags. A leading \`--\` is stripped;
@@ -1463,7 +1461,8 @@ Usage:
   cxmd [codex-launcher-options] [--] [codex-args...]
 
 Launch Codex CLI routed through Command Code's /v1/responses endpoint purely via
-in-memory \`-c\` overrides without modifying ~/.codex/config.toml or ~/.codex/auth.json.
+in-memory \`-c\` overrides. ccmd itself does not edit ~/.codex/config.toml or
+~/.codex/auth.json.
 \`cxmd\` is the direct shorthand for \`ccmd codex\`.
 
 Note: ccmd stops parsing its own flags at the first Codex argument, so place
@@ -1525,7 +1524,15 @@ Environment & Isolation:
                            non-interactive subcommands, or CCMD_NO_MODEL_PICKER=1
                            is set), fetches Command Code's /responses models and
                            passes a temporary model_catalog_json via -c (cleaned
-                           up on exit; never modifies ~/.codex).
+                           up on exit). Enter in /model makes Codex save the
+                           choice to ~/.codex/config.toml, where plain \`codex\`
+                           uses it too; press \`s\` on the reasoning screen to
+                           switch for this session only.
+  Shell commands           Blanks ${CODEX_API_KEY_ENV} and ${CODEX_HEADER_ENV_PREFIX}*
+                           in commands Codex runs (shell_environment_policy.set.*).
+                           Hooks and notify programs still receive them. Your own
+                           -c shell_environment_policy={...} or .set={...} removes
+                           this; use -c shell_environment_policy.set.NAME=...
   Privacy & auth isolation Sets cli_auth_credentials_store="ephemeral",
                            analytics.enabled=false, feedback.enabled=false,
                            check_for_update_on_startup=false,

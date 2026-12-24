@@ -16,10 +16,10 @@ import {
   TESTED_MIN_CLAUDE_VERSION,
   UNSET_CHILD_ENV_VARS,
   buildWindowsCmdSpawn,
+  fetchJson,
   getEnvValue,
   isInsecureNonLocalHttpUrl,
   isWindowsBatchFile,
-  readJsonBounded,
   redactUrlCredentials,
   resolveClaudeExecutable,
   stripControlChars,
@@ -73,11 +73,19 @@ export function tokenFingerprint(token: string): string {
   return createHash("sha256").update(token, "utf8").digest("hex").slice(0, 8);
 }
 
-function defaultGetBinaryVersion(
+export interface BinaryProblem {
+  status: "warn" | "fail";
+  detail: string;
+}
+
+const VERSION_TIMEOUT_MS = 5_000;
+
+export function getBinaryVersion(
   binaryPath: string,
   platform: NodeJS.Platform,
   env: NodeJS.ProcessEnv,
-): string | null {
+  timeoutMs = VERSION_TIMEOUT_MS,
+): string | null | BinaryProblem {
   let command = binaryPath;
   let args: string[] = ["--version"];
   let windowsVerbatimArguments = false;
@@ -87,8 +95,8 @@ function defaultGetBinaryVersion(
       command = cmdSpawn.command;
       args = cmdSpawn.args;
       windowsVerbatimArguments = true;
-    } catch {
-      return null;
+    } catch (err) {
+      return { status: "fail", detail: (err as Error).message };
     }
   }
   const res = spawnSync(command, args, {
@@ -96,15 +104,52 @@ function defaultGetBinaryVersion(
     stdio: ["ignore", "pipe", "pipe"],
     shell: false,
     windowsVerbatimArguments,
-    timeout: 5000,
+    timeout: timeoutMs,
     windowsHide: true,
     env,
   });
+  const code = (res.error as NodeJS.ErrnoException | undefined)?.code;
+  if (code === "ETIMEDOUT") {
+    // A cold start or a virus scan can be this slow; it does not prove a broken install.
+    return { status: "warn", detail: `--version did not finish within ${timeoutMs / 1000}s` };
+  }
   if (res.error !== undefined || res.status !== 0) {
-    return null;
+    return {
+      status: "fail",
+      detail: `--version failed: ${code ?? (res.status === null ? `killed by ${res.signal}` : `exit ${res.status}`)}`,
+    };
   }
   const firstLine = (res.stdout || res.stderr || "").trim().split(/\r?\n/)[0];
   return firstLine && firstLine.length > 0 ? firstLine : null;
+}
+
+function checkBinary(
+  name: "claude" | "codex",
+  binaryPath: string,
+  version: string | null | BinaryProblem,
+  minimum: string,
+  upgradeHint: string,
+): DoctorCheck {
+  if (version !== null && typeof version === "object") {
+    return {
+      name,
+      status: version.status,
+      detail: `${binaryPath} (${stripControlChars(version.detail)})`,
+      remediation:
+        version.status === "fail"
+          ? `Run \`${binaryPath} --version\` to see the error, then reinstall it.`
+          : `Run \`${binaryPath} --version\`; if it finishes, ignore this.`,
+    };
+  }
+  if (version && isOlderSemver(version, minimum)) {
+    return {
+      name,
+      status: "warn",
+      detail: `${binaryPath} (${version}; tested minimum is >= ${minimum})`,
+      remediation: upgradeHint,
+    };
+  }
+  return { name, status: "ok", detail: version ? `${binaryPath} (${version})` : binaryPath };
 }
 
 function parseSemver(raw: string): [number, number, number] | null {
@@ -176,6 +221,30 @@ function isConflictingSettingsEnvKey(key: string): boolean {
   );
 }
 
+function findMainGitRoot(cwd: string): string | null {
+  let dir = path.resolve(cwd);
+  while (!fs.existsSync(path.join(dir, ".git"))) {
+    const parent = path.dirname(dir);
+    if (parent === dir) {
+      return null;
+    }
+    dir = parent;
+  }
+  try {
+    // In a worktree .git is a file: "gitdir: <main>/.git/worktrees/<name>".
+    const link = fs.readFileSync(path.join(dir, ".git"), "utf8");
+    const gitDir = path.resolve(dir, link.replace(/^gitdir:\s*/, "").trim());
+    const common = path.resolve(
+      gitDir,
+      fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim(),
+    );
+    if (path.basename(common) === ".git") {
+      return path.dirname(common);
+    }
+  } catch {}
+  return dir;
+}
+
 export function scanClaudeSettingsConflicts(
   homeDir: string,
   cwd: string,
@@ -187,24 +256,16 @@ export function scanClaudeSettingsConflicts(
     claudeConfigDir && claudeConfigDir.length > 0
       ? claudeConfigDir
       : path.join(homeDir, ".claude");
+  // Claude Code reads settings.json from the working directory only, but keeps
+  // settings.local.json at the git root (the main checkout's root in a worktree).
   const candidates = [
     path.join(userConfigDir, "settings.json"),
-    path.join(userConfigDir, "settings.local.json"),
+    path.join(cwd, ".claude", "settings.json"),
+    path.join(cwd, ".claude", "settings.local.json"),
   ];
-  let dir = path.resolve(cwd);
-  for (;;) {
-    candidates.push(
-      path.join(dir, ".claude", "settings.json"),
-      path.join(dir, ".claude", "settings.local.json"),
-    );
-    if (fs.existsSync(path.join(dir, ".git"))) {
-      break;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) {
-      break;
-    }
-    dir = parent;
+  const gitRoot = platform === "win32" ? null : findMainGitRoot(cwd);
+  if (gitRoot !== null && gitRoot !== path.resolve(homeDir)) {
+    candidates.push(path.join(gitRoot, ".claude", "settings.local.json"));
   }
   if (platform === "darwin") {
     candidates.push("/Library/Application Support/ClaudeCode/managed-settings.json");
@@ -236,7 +297,8 @@ export function scanClaudeSettingsConflicts(
 
     let parsed: unknown;
     try {
-      parsed = JSON.parse(raw);
+      // Claude Code accepts a leading UTF-8 BOM.
+      parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
     } catch {
       continue;
     }
@@ -297,9 +359,9 @@ export interface RunDoctorOptions {
   cwd?: string;
   resolveTokenFn?: () => SecretResolution | null;
   resolveClaudeFn?: () => string | null;
-  getClaudeVersionFn?: (claudePath: string) => string | null;
+  getClaudeVersionFn?: (claudePath: string) => string | null | BinaryProblem;
   resolveCodexFn?: () => string | null;
-  getCodexVersionFn?: (codexPath: string) => string | null;
+  getCodexVersionFn?: (codexPath: string) => string | null | BinaryProblem;
   fetchFn?: typeof fetch;
   stdout?: (text: string) => void;
 }
@@ -365,22 +427,16 @@ export async function runDoctorCommand(options: RunDoctorOptions): Promise<numbe
     } else {
       const getVer =
         options.getCodexVersionFn ??
-        ((p: string) => defaultGetBinaryVersion(p, platform, env));
-      const ver = getVer(codexPath);
-      if (ver && isOlderSemver(ver, TESTED_MIN_CODEX_VERSION)) {
-        checks.push({
-          name: "codex",
-          status: "warn",
-          detail: `${codexPath} (${ver}; tested minimum is >= ${TESTED_MIN_CODEX_VERSION})`,
-          remediation: "Upgrade OpenAI Codex CLI if inline -c isolation flags are unsupported.",
-        });
-      } else {
-        checks.push({
-          name: "codex",
-          status: "ok",
-          detail: ver ? `${codexPath} (${ver})` : codexPath,
-        });
-      }
+        ((p: string) => getBinaryVersion(p, platform, env));
+      checks.push(
+        checkBinary(
+          "codex",
+          codexPath,
+          getVer(codexPath),
+          TESTED_MIN_CODEX_VERSION,
+          "Upgrade OpenAI Codex CLI if inline -c isolation flags are unsupported.",
+        ),
+      );
     }
 
     const conflicts = findConflictingEnvVars(env, platform, UNSET_CODEX_CHILD_ENV_VARS);
@@ -437,22 +493,16 @@ export async function runDoctorCommand(options: RunDoctorOptions): Promise<numbe
     } else {
       const getVer =
         options.getClaudeVersionFn ??
-        ((p: string) => defaultGetBinaryVersion(p, platform, env));
-      const ver = getVer(claudePath);
-      if (ver && isOlderSemver(ver, TESTED_MIN_CLAUDE_VERSION)) {
-        checks.push({
-          name: "claude",
-          status: "warn",
-          detail: `${claudePath} (${ver}; tested minimum is >= ${TESTED_MIN_CLAUDE_VERSION})`,
-          remediation: "Upgrade Claude Code if host-managed isolation env vars are ignored.",
-        });
-      } else {
-        checks.push({
-          name: "claude",
-          status: "ok",
-          detail: ver ? `${claudePath} (${ver})` : claudePath,
-        });
-      }
+        ((p: string) => getBinaryVersion(p, platform, env));
+      checks.push(
+        checkBinary(
+          "claude",
+          claudePath,
+          getVer(claudePath),
+          TESTED_MIN_CLAUDE_VERSION,
+          "Upgrade Claude Code if host-managed isolation env vars are ignored.",
+        ),
+      );
     }
 
     const conflicts = findConflictingEnvVars(env, platform, UNSET_CHILD_ENV_VARS);
@@ -512,89 +562,76 @@ export async function runDoctorCommand(options: RunDoctorOptions): Promise<numbe
     if (resolved !== null) {
       headers.Authorization = `Bearer ${resolved.token}`;
     }
-    let response: Response | null = null;
-    try {
-      response = await fetchFn(url, {
-        method: "GET",
-        headers,
-        redirect: "error",
-        signal: AbortSignal.timeout(15_000),
-      });
-    } catch (err) {
-      checks.push({
-        name: "provider",
-        status: "fail",
-        detail: `${safeUrl} unreachable: ${stripControlChars((err as Error).message)}`,
-        remediation: "Check network access or COMMAND_CODE_BASE_URL.",
-      });
-    }
-
-    if (response !== null) {
-      if (!response.ok) {
+    const result = await fetchJson({ url, headers, timeoutMs: 15_000, fetchFn });
+    if (result.kind !== "ok") {
+      const fail = (detail: string, remediation: string): void => {
         checks.push({
           name: "provider",
           status: "fail",
-          detail: `${safeUrl} returned HTTP ${response.status} ${stripControlChars(response.statusText)}`.trim(),
-          remediation: "Check COMMAND_CODE_BASE_URL and your token.",
+          detail: `${safeUrl} ${stripControlChars(detail)}`.trim(),
+          remediation,
         });
+      };
+      if (result.kind === "http") {
+        fail(
+          `returned HTTP ${result.status} ${result.statusText}`,
+          "Check COMMAND_CODE_BASE_URL and your token.",
+        );
+      } else if (result.kind === "body") {
+        fail(
+          `returned invalid JSON: ${result.message}`,
+          "Check COMMAND_CODE_BASE_URL — the endpoint did not return JSON.",
+        );
+      } else if (result.kind === "redirect") {
+        fail(
+          "redirected, and redirects are not followed",
+          "Set COMMAND_CODE_BASE_URL to the final URL.",
+        );
       } else {
-        let payload: unknown;
-        let jsonOk = false;
-        try {
-          payload = await readJsonBounded(response);
-          jsonOk = true;
-        } catch (err) {
-          checks.push({
-            name: "provider",
-            status: "fail",
-            detail: `${safeUrl} returned invalid JSON: ${stripControlChars((err as Error).message)}`,
-            remediation:
-              "Check COMMAND_CODE_BASE_URL — the endpoint did not return JSON.",
-          });
-        }
-        if (jsonOk) {
-          if (
-            typeof payload === "object" &&
-            payload !== null &&
-            Array.isArray((payload as { data?: unknown }).data)
-          ) {
-            const list = (payload as { data: ProviderModel[] }).data;
-            let countLabel = "";
-            if (target === "codex") {
-              const respCount = filterModels(list, "codex").length;
-              countLabel = `${respCount} /responses-compatible model(s)`;
-            } else {
-              const msgCount = filterModels(list, "claude").length;
-              const hasResp = list.some(
-                (m) =>
-                  typeof m === "object" &&
-                  m !== null &&
-                  Array.isArray(m.supported_endpoints) &&
-                  m.supported_endpoints.includes("/responses"),
-              );
-              if (hasResp) {
-                const respCount = filterModels(list, "codex").length;
-                countLabel = `${msgCount} /messages, ${respCount} /responses model(s)`;
-              } else {
-                countLabel = `${msgCount} /messages-compatible model(s)`;
-              }
-            }
-            checks.push({
-              name: "provider",
-              status: insecureHttp ? "warn" : "ok",
-              detail: insecureHttp
-                ? `${safeUrl} reachable (${countLabel}; warning: non-HTTPS URL)`
-                : `${safeUrl} reachable (${countLabel})`,
-            });
-          } else {
-            checks.push({
-              name: "provider",
-              status: "warn",
-              detail: `${safeUrl} reachable (unexpected JSON shape)`,
-            });
-          }
+        fail(
+          result.kind === "timeout" ? result.message : `unreachable: ${result.message}`,
+          "Check network access or COMMAND_CODE_BASE_URL.",
+        );
+      }
+    } else if (
+      typeof result.payload === "object" &&
+      result.payload !== null &&
+      Array.isArray((result.payload as { data?: unknown }).data)
+    ) {
+      const list = (result.payload as { data: ProviderModel[] }).data;
+      let countLabel = "";
+      if (target === "codex") {
+        const respCount = filterModels(list, "codex").length;
+        countLabel = `${respCount} /responses-compatible model(s)`;
+      } else {
+        const msgCount = filterModels(list, "claude").length;
+        const hasResp = list.some(
+          (m) =>
+            typeof m === "object" &&
+            m !== null &&
+            Array.isArray(m.supported_endpoints) &&
+            m.supported_endpoints.includes("/responses"),
+        );
+        if (hasResp) {
+          const respCount = filterModels(list, "codex").length;
+          countLabel = `${msgCount} /messages, ${respCount} /responses model(s)`;
+        } else {
+          countLabel = `${msgCount} /messages-compatible model(s)`;
         }
       }
+      checks.push({
+        name: "provider",
+        status: insecureHttp ? "warn" : "ok",
+        detail: insecureHttp
+          ? `${safeUrl} reachable (${countLabel}; warning: non-HTTPS URL)`
+          : `${safeUrl} reachable (${countLabel})`,
+      });
+    } else {
+      checks.push({
+        name: "provider",
+        status: "warn",
+        detail: `${safeUrl} reachable (unexpected JSON shape)`,
+      });
     }
   }
 

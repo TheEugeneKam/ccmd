@@ -12,7 +12,8 @@ Examples:
   # Bash:
   eval "$(${program} completions bash)"
 
-  # Zsh:
+  # Zsh (skip the first line if your ~/.zshrc already runs compinit):
+  autoload -Uz compinit && compinit
   eval "$(${program} completions zsh)"
 
   # Fish:
@@ -275,6 +276,7 @@ _cxmd() {
 }
 (( $+functions[compdef] )) && compdef _ccmd ccmd
 (( $+functions[compdef] )) && compdef _cxmd cxmd
+(( $+functions[compdef] )) || print -u2 "ccmd: zsh completions need compinit; run 'autoload -Uz compinit && compinit' first"
 `;
 
     case "fish":

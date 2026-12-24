@@ -4,9 +4,9 @@ import path from "node:path";
 import process from "node:process";
 import type { CliProgram, ModelsTarget } from "./args";
 import {
+  fetchJson,
   getEnvValue,
   isClaudeModelId,
-  readJsonBounded,
   redactUrlCredentials,
   stripControlChars,
   validateBaseUrl,
@@ -22,6 +22,8 @@ const CLAUDE_NON_INTERACTIVE_SUBCOMMANDS = new Set([
   "attach",
   "auth",
   "auto-mode",
+  "bridge",
+  "daemon",
   "doctor",
   "gateway",
   "import",
@@ -33,14 +35,51 @@ const CLAUDE_NON_INTERACTIVE_SUBCOMMANDS = new Set([
   "plugins",
   "project",
   "purge",
+  "rc",
+  "remote",
+  "remote-control",
   "respawn",
   "rm",
+  "sandbox",
+  "self-hosted-agent-proxy",
+  "self-hosted-runner",
   "setup-token",
   "stop",
+  "sync",
   "ultrareview",
   "update",
   "upgrade",
 ]);
+
+// Claude Code assumes 1M tokens for a model it does not know; behavesAs gives 200k.
+export const CLAUDE_BEHAVES_AS_CONTEXT_TOKENS = 200_000;
+
+/**
+ * `behavesAs` makes Claude Code treat a non-Claude ID as a model it knows. It then
+ * ignores CLAUDE_CODE_MAX_CONTEXT_TOKENS and lowers xhigh effort to high, so leave
+ * it out when either was requested. When only xhigh was, declare the window that
+ * behavesAs would have implied. Claude models ignore that variable unless
+ * DISABLE_COMPACT is set, so do not declare it then.
+ */
+export function resolvePickerCapabilities(options: {
+  effort: string | null;
+  hasContextWindow: boolean;
+  compactDisabled: boolean;
+}): { omitBehavesAs: boolean; contextTokens: number | null } {
+  if (options.hasContextWindow) {
+    return { omitBehavesAs: true, contextTokens: null };
+  }
+  const wantsXhigh = options.effort?.trim().toLowerCase() === "xhigh";
+  return {
+    omitBehavesAs: wantsXhigh,
+    contextTokens:
+      wantsXhigh && !options.compactDisabled ? CLAUDE_BEHAVES_AS_CONTEXT_TOKENS : null,
+  };
+}
+
+export function isClaudeSubcommand(arg: string | undefined): boolean {
+  return arg !== undefined && CLAUDE_NON_INTERACTIVE_SUBCOMMANDS.has(arg);
+}
 
 // Flags that always consume the next argument.
 const CLAUDE_VALUE_FLAGS = new Set([
@@ -278,37 +317,18 @@ export async function runModelsCommand(options: {
     headers.Authorization = `Bearer ${options.token}`;
   }
 
-  let response: Response;
-  try {
-    response = await fetchFn(url, {
-      method: "GET",
-      headers,
-      redirect: "error",
-      signal: AbortSignal.timeout(15_000),
-    });
-  } catch (err) {
+  const result = await fetchJson({ url, headers, timeoutMs: 15_000, fetchFn });
+  if (result.kind !== "ok") {
+    const detail =
+      result.kind === "http"
+        ? `HTTP ${result.status} ${result.statusText}`
+        : result.message;
     stderr(
-      `${program}: failed to fetch models from ${safeUrl}: ${stripControlChars((err as Error).message)}\n`,
+      `${program}: ${result.kind === "body" ? "invalid JSON from" : "failed to fetch models from"} ${safeUrl}: ${stripControlChars(detail).trim()}\n`,
     );
     return 1;
   }
-
-  if (!response.ok) {
-    const statusText = stripControlChars(response.statusText).trim();
-    const statusPart = statusText.length > 0 ? `HTTP ${response.status} ${statusText}` : `HTTP ${response.status}`;
-    stderr(`${program}: failed to fetch models from ${safeUrl}: ${statusPart}\n`);
-    return 1;
-  }
-
-  let payload: unknown;
-  try {
-    payload = await readJsonBounded(response);
-  } catch (err) {
-    stderr(
-      `${program}: invalid JSON from ${safeUrl}: ${stripControlChars((err as Error).message)}\n`,
-    );
-    return 1;
-  }
+  const payload = result.payload;
 
   const data =
     typeof payload === "object" &&
@@ -413,7 +433,7 @@ export function shouldInjectClaudeModelPicker(
     }
     if (!checkedFirstPositional) {
       checkedFirstPositional = true;
-      if (CLAUDE_NON_INTERACTIVE_SUBCOMMANDS.has(arg)) {
+      if (isClaudeSubcommand(arg)) {
         return false;
       }
     }
@@ -549,7 +569,11 @@ export function orderClaudePickerModels(
 
 export function buildClaudeModelPickerData(
   models: readonly ProviderModel[],
-  options?: { platform?: NodeJS.Platform; selectedModel?: string | null },
+  options?: {
+    platform?: NodeJS.Platform;
+    selectedModel?: string | null;
+    omitBehavesAs?: boolean;
+  },
 ): ClaudeModelPickerData | null {
   const ordered = orderClaudePickerModels(models, {
     selectedModel: options?.selectedModel,
@@ -568,7 +592,7 @@ export function buildClaudeModelPickerData(
       `Command Code · ${model}` + (ctx !== "-" ? ` · ${ctx} ctx` : "")
     ).slice(0, 120);
     const row: ClaudeModelPickerOption = { model, label, description };
-    if (!isClaudeModelId(model)) {
+    if (!options?.omitBehavesAs && !isClaudeModelId(model)) {
       row.behavesAs = CLAUDE_NON_CLAUDE_BEHAVES_AS;
     }
     return row;
@@ -640,6 +664,7 @@ export async function fetchClaudeModelPickerData(options: {
   platform?: NodeJS.Platform;
   fetchFn?: typeof fetch;
   timeoutMs?: number;
+  omitBehavesAs?: boolean;
 }): Promise<ClaudeModelPickerData | null> {
   const env = options.env ?? process.env;
   const platform = options.platform ?? process.platform;
@@ -655,28 +680,16 @@ export async function fetchClaudeModelPickerData(options: {
     headers.Authorization = `Bearer ${options.token}`;
   }
 
-  let response: Response;
-  try {
-    response = await fetchFn(url, {
-      method: "GET",
-      headers,
-      redirect: "error",
-      signal: AbortSignal.timeout(options.timeoutMs ?? CLAUDE_MODEL_PICKER_TIMEOUT_MS),
-    });
-  } catch {
+  const result = await fetchJson({
+    url,
+    headers,
+    timeoutMs: options.timeoutMs ?? CLAUDE_MODEL_PICKER_TIMEOUT_MS,
+    fetchFn,
+  });
+  if (result.kind !== "ok") {
     return null;
   }
-
-  if (!response.ok) {
-    return null;
-  }
-
-  let payload: unknown;
-  try {
-    payload = await readJsonBounded(response);
-  } catch {
-    return null;
-  }
+  const payload = result.payload;
 
   const data =
     typeof payload === "object" &&
@@ -692,6 +705,7 @@ export async function fetchClaudeModelPickerData(options: {
   return buildClaudeModelPickerData(data, {
     platform,
     selectedModel: options.selectedModel,
+    omitBehavesAs: options.omitBehavesAs,
   });
 }
 
