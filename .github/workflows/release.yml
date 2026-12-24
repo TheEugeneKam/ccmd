@@ -262,6 +262,11 @@ jobs:
       - run: npm install -g npm@^11.5.1
       - name: Publish with appropriate dist-tag
         run: |
+          VERSION="${GITHUB_REF_NAME#v}"
+          if npm view "useccmd@$VERSION" version >/dev/null 2>&1; then
+            echo "::notice::useccmd@$VERSION is already on npm; nothing to publish."
+            exit 0
+          fi
           DIST_TAG="latest"
           case "${GITHUB_REF_NAME}" in
             *-*) DIST_TAG="next" ;;
