@@ -1,6 +1,6 @@
 {
   "name": "useccmd",
-  "version": "0.1.1",
+  "version": "0.1.2",
   "description": "Cross-platform launcher CLI that routes Claude Code (ccmd / ccmd claude) and OpenAI Codex CLI (cxmd / ccmd codex) through a Command Code subscription, leaving your ~/.claude and ~/.codex logins alone",
   "type": "module",
   "license": "MIT",

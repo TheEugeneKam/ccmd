@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.1.2] - 2026-12-25
 
 ### Security
 - Codex no longer exposes the Command Code token or secret custom headers to the shell commands it runs, or writes them to its shell snapshot file. The README wrongly said Codex hid them by default.
