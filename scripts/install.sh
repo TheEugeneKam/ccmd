@@ -130,29 +130,32 @@ has_newline() {
   esac
 }
 
+# True when an uncommented line of $1 that sets PATH lists $2 (or its shell-quoted
+# form $3) as a whole entry. Other mentions (XDG_BIN_HOME, aliases) do not count.
 profile_has_dir() {
-  _file="$1"
-  _abs="$2"
-  _expr="$3"
-  [ -f "$_file" ] || return 1
-  _uncommented="$(grep -v '^[[:space:]]*#' "$_file" 2>/dev/null || true)"
-  [ -n "$_uncommented" ] || return 1
-  if printf '%s\n' "$_uncommented" | grep -Fq \
-    -e "\"$_abs:" -e "\"$_abs\"" -e ":$_abs:" -e ":$_abs\"" -e "=$_abs:" -e "\"$_abs/:" -e "\"$_abs/\""; then
-    return 0
-  fi
-  if [ "$_expr" != "$_abs" ] && printf '%s\n' "$_uncommented" | grep -Fq \
-    -e "\"$_expr:" -e "\"$_expr\"" -e ":$_expr:" -e ":$_expr\"" -e "=$_expr:" -e "\"$_expr/:" -e "\"$_expr/\""; then
-    return 0
-  fi
-  if [ "$_expr" = '$HOME/.local/bin' ] && printf '%s\n' "$_uncommented" | grep -Fq \
-    -e '"${HOME}/.local/bin:' -e '"${HOME}/.local/bin"' -e ':${HOME}/.local/bin:' -e '=${HOME}/.local/bin:'; then
-    return 0
-  fi
-  if printf '%s\n' "$_uncommented" | grep -Eq "(^|[=:\"])$_abs([:/\"]|$)"; then
-    return 0
-  fi
-  return 1
+  [ -f "$1" ] || return 1
+  CCMD_ABS="$2" CCMD_EXPR="$3" awk '
+    function has(s, d,   i, prev, before, after) {
+      prev = " "
+      while (d != "" && (i = index(s, d)) > 0) {
+        before = (i == 1) ? prev : substr(s, i - 1, 1)
+        prev = substr(d, length(d))
+        s = substr(s, i + length(d))
+        after = s
+        sub(/^\//, "", after)
+        after = (after == "") ? " " : substr(after, 1, 1)
+        if (index(" \t=:(\"\047", before) && index(" \t:;)\"\047", after)) return 1
+      }
+      return 0
+    }
+    /^[ \t]*#/ { next }
+    match($0, /(^|[^A-Za-z0-9_])(PATH[+]?=|path[+]?=[(]|fish_add_path[ \t])/) {
+      v = substr($0, RSTART + RLENGTH - 1)
+      gsub(/[$][{]HOME[}]/, "$HOME", v)
+      if (has(v, ENVIRON["CCMD_ABS"]) || has(v, ENVIRON["CCMD_EXPR"])) { found = 1; exit }
+    }
+    END { exit !found }
+  ' "$1"
 }
 
 warn_if_shadowed() {
@@ -223,11 +226,15 @@ ensure_path_configured() {
       ;;
     bash)
       if [ "$UNAME_S" = "Darwin" ]; then
-        if [ -f "$HOME/.bash_profile" ] || [ ! -f "$HOME/.bashrc" ]; then
-          profile="$HOME/.bash_profile"
-        else
-          profile="$HOME/.bashrc"
-        fi
+        # Terminal opens login shells: bash reads only the first of these that
+        # exists, so never create one that would hide another.
+        profile="$HOME/.bash_profile"
+        for _f in .bash_profile .bash_login .profile; do
+          if [ -f "$HOME/$_f" ]; then
+            profile="$HOME/$_f"
+            break
+          fi
+        done
       else
         if [ -f "$HOME/.bashrc" ] || [ ! -f "$HOME/.profile" ]; then
           profile="$HOME/.bashrc"
@@ -321,6 +328,7 @@ main() {
   if [ -n "$VERSION" ]; then
     is_valid_version "$VERSION" || die "invalid --version value '$VERSION'"
     case "$VERSION" in
+      latest) VERSION="" ;;
       v*) ;;
       *) VERSION="v${VERSION}" ;;
     esac
@@ -342,7 +350,7 @@ main() {
       fi
       ;;
     *)
-      die "unsupported OS: $UNAME_S (install via 'npx github:${REPO}' or 'bunx github:${REPO}' instead)"
+      die "unsupported OS: $UNAME_S (install via 'npm install -g useccmd' or 'bun add -g useccmd' instead)"
       ;;
   esac
 
@@ -355,7 +363,7 @@ main() {
         ARCH="x64"
       fi
       ;;
-    *) die "unsupported architecture: $UNAME_M (install via 'npx github:${REPO}' or 'bunx github:${REPO}' instead)" ;;
+    *) die "unsupported architecture: $UNAME_M (install via 'npm install -g useccmd' or 'bun add -g useccmd' instead)" ;;
   esac
 
   ASSET="ccmd-${OS}-${ARCH}${LIBC_SUFFIX}"

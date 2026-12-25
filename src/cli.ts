@@ -28,6 +28,7 @@ import {
   buildWindowsCmdSpawn,
   checkBunDotenvGuard,
   formatDryRun,
+  deleteEnvKeyCaseAware,
   getEnvValue,
   hasEnvKey,
   isWindowsBatchFile,
@@ -44,7 +45,9 @@ import {
 } from "./env";
 import {
   fetchClaudeModelPickerData,
+  isClaudeSubcommand,
   prepareClaudeModelPickerTempFile,
+  resolvePickerCapabilities,
   runModelsCommand,
   shouldInjectClaudeModelPicker,
 } from "./models";
@@ -435,6 +438,16 @@ async function main(): Promise<void> {
     return;
   }
 
+  if (parsed.model === "default") {
+    // Claude Code resolves "default" only from its own --model flag, not from
+    // ANTHROPIC_MODEL. A flag before a subcommand would break its routing.
+    parsed.model = null;
+    deleteEnvKeyCaseAware(process.env, "ANTHROPIC_MODEL", process.platform);
+    if (!isClaudeSubcommand(parsed.claudeArgs[0])) {
+      parsed.claudeArgs = ["--model", "default", ...parsed.claudeArgs];
+    }
+  }
+
   const autoCompactWindow = resolveAutoCompactWindow(
     contextWindow.value,
     process.env,
@@ -448,6 +461,24 @@ async function main(): Promise<void> {
     process.exitCode = 2;
     return;
   }
+
+  const selectedModel =
+    parsed.model ?? getEnvValue(process.env, "ANTHROPIC_MODEL", process.platform) ?? null;
+  const pickerCapabilities = resolvePickerCapabilities({
+    effort:
+      parsed.effort ??
+      getEnvValue(process.env, "CLAUDE_CODE_EFFORT_LEVEL", process.platform) ??
+      null,
+    hasContextWindow:
+      contextWindow.value !== null ||
+      Number.parseInt(
+        getEnvValue(process.env, "CLAUDE_CODE_MAX_CONTEXT_TOKENS", process.platform) ?? "",
+        10,
+      ) > 0,
+    compactDisabled: /^(1|true|yes|on)$/i.test(
+      getEnvValue(process.env, "DISABLE_COMPACT", process.platform)?.trim() ?? "",
+    ),
+  });
 
   if (parsed.dryRun) {
     process.stdout.write(
@@ -478,6 +509,11 @@ async function main(): Promise<void> {
           process.platform,
         ),
         inheritedModel: getEnvValue(process.env, "ANTHROPIC_MODEL", process.platform),
+        inheritedDefaultModel: getEnvValue(
+          process.env,
+          "ANTHROPIC_DEFAULT_MODEL",
+          process.platform,
+        ),
         inheritedAutoModeServer: getEnvValue(
           process.env,
           "CLAUDE_CODE_AUTO_MODE_SERVER",
@@ -509,6 +545,7 @@ async function main(): Promise<void> {
           stdinIsTTY: true,
           stdoutIsTTY: true,
         }),
+        pickerContextTokens: pickerCapabilities.contextTokens,
         claudeArgs: parsed.claudeArgs,
       }),
     );
@@ -549,16 +586,23 @@ async function main(): Promise<void> {
       stdoutIsTTY: Boolean(process.stdout.isTTY),
     })
   ) {
-    const selectedModel =
-      parsed.model ?? getEnvValue(process.env, "ANTHROPIC_MODEL", process.platform) ?? null;
     const pickerData = await fetchClaudeModelPickerData({
       baseUrl,
       token: resolved.token,
       selectedModel,
+      omitBehavesAs: pickerCapabilities.omitBehavesAs,
       env: process.env,
       platform: process.platform,
     });
     if (pickerData !== null) {
+      if (pickerCapabilities.contextTokens !== null) {
+        setEnvCaseAware(
+          childEnv,
+          "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
+          String(pickerCapabilities.contextTokens),
+          process.platform,
+        );
+      }
       if (!hasEnvKey(process.env, "ANTHROPIC_DEFAULT_MODEL", process.platform)) {
         setEnvCaseAware(
           childEnv,
@@ -600,6 +644,14 @@ async function main(): Promise<void> {
 
   spawnWithSignals(claudePath, launchArgs, childEnv, "claude", program, pickerCleanup);
 }
+
+// A reader such as `head` may close the pipe early; that is not an error.
+process.stdout.on("error", (err: NodeJS.ErrnoException) => {
+  if (err.code === "EPIPE") {
+    process.exit();
+  }
+  throw err;
+});
 
 main().catch((err) => {
   const program = detectProgramName();

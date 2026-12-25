@@ -49,6 +49,11 @@ export function openBrowserUrl(
       return false;
     }
     res = spawnSync(xdgOpen, [url], { env, stdio: "ignore", timeout: 5000 });
+    // Without a desktop environment xdg-open runs the browser in the foreground, so
+    // still running means it opened. Only xdg-open is killed, not the browser.
+    if ((res.error as NodeJS.ErrnoException | undefined)?.code === "ETIMEDOUT") {
+      return true;
+    }
   } else if (platform === "win32") {
     const rundll32 = resolveWindowsSystemExecutable("System32\\rundll32.exe", env);
     res = spawnSync(rundll32, ["url.dll,FileProtocolHandler", url], {
@@ -241,14 +246,18 @@ export async function readSecretFromStream(
         }
         if (ch === "\u007f" || ch === "\b") {
           if (buffer.length > 0) {
-            buffer = buffer.slice(0, -1);
+            buffer = Array.from(buffer).slice(0, -1).join("");
           }
           continue;
         }
-        const code = ch.charCodeAt(0);
-        if (code >= 0x20 && code <= 0x7e) {
-          buffer += ch;
+        if (ch === "\u0015") {
+          // Ctrl-U clears the line.
+          buffer = "";
+          continue;
         }
+        // Keep unsupported characters: sanitizeToken rejects them, whereas dropping
+        // them here would silently store a different token.
+        buffer += ch;
       }
     };
 
@@ -321,6 +330,9 @@ export async function runAuthCommand(
     stdout(
       `Imported Command Code token from ${stripControlChars(fromCmd.source)} into ${stripControlChars(stored.source)}\n`,
     );
+    if (stored.note !== undefined) {
+      stderr(`${program}: note: ${stored.note}\n`);
+    }
     const activeEnvVar = getActiveTokenEnvVar(env, platform);
     if (activeEnvVar !== null) {
       stderr(
@@ -361,6 +373,9 @@ export async function runAuthCommand(
       return 1;
     }
     stdout(`Stored Command Code token in ${stored.source}\n`);
+    if (stored.note !== undefined) {
+      stderr(`${program}: note: ${stored.note}\n`);
+    }
     const activeEnvVar = getActiveTokenEnvVar(env, platform);
     if (activeEnvVar !== null) {
       stderr(
@@ -373,9 +388,9 @@ export async function runAuthCommand(
   const cleared = clearToken(options);
   if (!cleared.ok) {
     stderr(`${program}: ${stripControlChars(cleared.message)}\n`);
-    return 1;
+  } else {
+    stdout(`${stripControlChars(cleared.message)}\n`);
   }
-  stdout(`${stripControlChars(cleared.message)}\n`);
   const remaining = resolveToken(options);
   if (remaining !== null) {
     const safeSource = stripControlChars(remaining.source);
@@ -392,5 +407,5 @@ export async function runAuthCommand(
       stderr(`${program}: note: a token is still resolvable from ${safeSource}.\n`);
     }
   }
-  return 0;
+  return cleared.ok ? 0 : 1;
 }

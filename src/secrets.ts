@@ -15,6 +15,7 @@ import {
 export interface CommandResult {
   status: number | null;
   stdout: string;
+  stderr?: string;
   error?: Error;
   timedOut?: boolean;
 }
@@ -40,7 +41,7 @@ export interface ResolveTokenOptions {
 }
 
 export type StoreTokenResult =
-  | { ok: true; source: string }
+  | { ok: true; source: string; note?: string }
   | { ok: false; message: string };
 
 export type ClearTokenResult =
@@ -218,7 +219,11 @@ export function defaultRunCommand(
     env: { ...env },
     input: stdin,
     encoding: "utf8",
-    stdio: [stdin !== undefined ? "pipe" : "ignore", "pipe", "ignore"],
+    stdio: [
+      stdin !== undefined ? "pipe" : "ignore",
+      "pipe",
+      cmd === "secret-tool" ? "pipe" : "ignore",
+    ],
     timeout: SECRET_CMD_TIMEOUT_MS,
     windowsHide: true,
   });
@@ -226,6 +231,7 @@ export function defaultRunCommand(
   return {
     status: result.status,
     stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
     error: result.error,
     timedOut: code === "ETIMEDOUT",
   };
@@ -777,7 +783,15 @@ export function storeToken(
       `${clean}\n`,
     );
     if (passRes.error === undefined && passRes.status === 0) {
-      return { ok: true, source: `pass(${passEntry})` };
+      return {
+        ok: true,
+        source: `pass(${passEntry})`,
+        ...(isEnoent(stRes.error)
+          ? {}
+          : {
+              note: "secret-tool did not accept the token; if an older one is stored there it takes precedence over pass (check with `auth status`).",
+            }),
+      };
     }
 
     if (stRes.timedOut || passRes.timedOut) {
@@ -917,6 +931,7 @@ export function clearToken(options: ResolveTokenOptions = {}): ClearTokenResult 
       getEnvValue(env, "COMMAND_CODE_PASS_ENTRY", platform) || DEFAULT_PASS_ENTRY;
     const removed: string[] = [];
     const errors: string[] = [];
+    let unchecked = "";
 
     if (hasExplicitAccount || account.length > 0) {
       const scopedAttrs = [
@@ -942,6 +957,13 @@ export function clearToken(options: ResolveTokenOptions = {}): ClearTokenResult 
           errors.push(
             `failed to clear secret-tool(application=${SECRET_APP_ATTR},service=${service},account=${account})`,
           );
+        }
+      } else {
+        // Both "not found" and "keyring unreachable" exit 1; only the latter
+        // prints "secret-tool: <reason>".
+        const reason = /^secret-tool: (.+)$/m.exec(existing.stderr ?? "")?.[1];
+        if (reason !== undefined) {
+          unchecked = `could not check secret-tool: ${reason}`;
         }
       }
     }
@@ -982,7 +1004,13 @@ export function clearToken(options: ResolveTokenOptions = {}): ClearTokenResult 
       return { ok: false, message: errors.join("; ") };
     }
     if (removed.length > 0) {
-      return { ok: true, message: `removed token from ${removed.join(", ")}` };
+      return {
+        ok: true,
+        message: `removed token from ${removed.join(", ")}${unchecked ? ` (${unchecked})` : ""}`,
+      };
+    }
+    if (unchecked) {
+      return { ok: false, message: unchecked };
     }
     return { ok: true, message: "no stored Linux secret entry found" };
   }

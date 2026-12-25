@@ -117,14 +117,13 @@ function getEnvValue(env, key, platform = process.platform) {
 }
 function redactUrlCredentials(rawUrl) {
   try {
-    const parsed = new URL(rawUrl);
-    if (parsed.username.length > 0 || parsed.password.length > 0) {
-      return `${parsed.protocol}//<redacted>@${parsed.host}${parsed.pathname}${parsed.search}${parsed.hash}`;
+    const { protocol, username, password, hostname } = new URL(rawUrl);
+    const plausibleHost = /[.:]/.test(hostname) || hostname === "localhost";
+    if (/^https?:$/.test(protocol) && username === "" && password === "" && (plausibleHost || !rawUrl.includes("@"))) {
+      return rawUrl;
     }
-    return rawUrl;
-  } catch {
-    return rawUrl.replace(/:\/\/[^/?#]+@/, "://<redacted>@");
-  }
+  } catch {}
+  return rawUrl.replace(/^([a-z][a-z0-9+.-]*:\/\/)?.*@/is, "$1<redacted>@");
 }
 function stripControlChars(text) {
   return text.replace(/\x1b\][^\x07\x1b]*(?:\x07|\x1b\\)/g, "").replace(/\x1b\[[0-?]*[ -/]*[@-~]/g, "").replace(/[\x00-\x1f\x7f-\x9f]/g, "");
@@ -420,16 +419,15 @@ function parseCustomHeaderLines(raw) {
     return [];
   }
   const result = [];
-  for (const rawLine of raw.split(`
-`)) {
+  for (const [idx, rawLine] of raw.split(`
+`).entries()) {
     const line = rawLine.replace(/\r$/, "").trim();
     if (line.length === 0) {
       continue;
     }
     const colonIdx = line.indexOf(":");
     if (colonIdx === -1) {
-      result.push({ name: line, value: "" });
-      continue;
+      throw new Error(`line ${idx + 1} of COMMAND_CODE_CUSTOM_HEADERS has no ':' (expected 'Name: value')`);
     }
     result.push({
       name: line.slice(0, colonIdx).trim(),
@@ -462,7 +460,7 @@ function resolveCustomHeaders(parentEnv, zdr, platform = process.platform) {
     }
     nonZdr.push(h);
   }
-  const lines = nonZdr.map((h) => h.value.length > 0 ? `${h.name}: ${h.value}` : h.name);
+  const lines = nonZdr.map((h) => h.value.length > 0 ? `${h.name}: ${h.value}` : `${h.name}:`);
   if (enableZdr) {
     lines.push("x-cmd-zdr: 1");
   }
@@ -699,6 +697,8 @@ function formatDryRun(options) {
     lines.push(`CLAUDE_CODE_MAX_CONTEXT_TOKENS=${options.maxContextTokens}`);
   } else if (options.inheritedMaxContextTokens !== undefined && options.inheritedMaxContextTokens.length > 0) {
     lines.push(`CLAUDE_CODE_MAX_CONTEXT_TOKENS=${shellQuote(options.inheritedMaxContextTokens)}  # (inherited)`);
+  } else if (options.modelPickerNote && options.pickerContextTokens) {
+    lines.push(`CLAUDE_CODE_MAX_CONTEXT_TOKENS=${options.pickerContextTokens}  # (interactive launch with xhigh; set --context-window to change)`);
   }
   if (options.autoCompactWindow !== undefined && options.autoCompactWindow !== null) {
     lines.push(`CLAUDE_CODE_AUTO_COMPACT_WINDOW=${options.autoCompactWindow}`);
@@ -714,6 +714,9 @@ function formatDryRun(options) {
     lines.push(`ANTHROPIC_MODEL=${shellQuote(options.model)}`);
   } else if (options.inheritedModel !== undefined && options.inheritedModel.length > 0) {
     lines.push(`ANTHROPIC_MODEL=${shellQuote(options.inheritedModel)}  # (inherited)`);
+  }
+  if (options.inheritedDefaultModel !== undefined && options.inheritedDefaultModel.length > 0) {
+    lines.push(`ANTHROPIC_DEFAULT_MODEL=${shellQuote(options.inheritedDefaultModel)}  # (inherited)`);
   }
   const tiers = resolveModelTiers({
     model: options.model,
@@ -819,38 +822,82 @@ function resolveClaudeExecutable(env = process.env, platform = process.platform,
   }
   return null;
 }
-async function readJsonBounded(response, maxBytes = 10 * 1024 * 1024) {
+async function readJsonBounded(response, deadline, maxBytes) {
   if (!response.body) {
-    const text = await response.text();
-    if (Buffer.byteLength(text, "utf8") > maxBytes) {
-      throw new Error(`response body exceeded ${maxBytes} bytes`);
-    }
-    return JSON.parse(text);
+    return JSON.parse(await Promise.race([response.text(), deadline]));
   }
   const reader = response.body.getReader();
   const chunks = [];
   let total = 0;
+  let complete = false;
   try {
     for (;; ) {
-      const { done, value } = await reader.read();
+      const { done, value } = await Promise.race([reader.read(), deadline]);
       if (done) {
         break;
       }
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          try {
-            await reader.cancel();
-          } catch {}
-          throw new Error(`response body exceeded ${maxBytes} bytes`);
-        }
-        chunks.push(value);
+      total += value.byteLength;
+      if (total > maxBytes) {
+        throw new Error(`response body exceeded ${maxBytes} bytes`);
       }
+      chunks.push(value);
     }
+    complete = true;
   } finally {
+    if (!complete) {
+      reader.cancel().catch(() => {});
+    }
     reader.releaseLock();
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+function describeFetchError(err) {
+  const { message, cause } = err;
+  const reason = cause?.code ?? cause?.message;
+  return typeof reason === "string" && reason.length > 0 ? `${message} (${reason})` : message;
+}
+async function fetchJson(options) {
+  const fetchFn = options.fetchFn ?? globalThis.fetch;
+  const controller = new AbortController;
+  let timer;
+  let timedOut = false;
+  const deadline = new Promise((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      const err = new Error(`timed out after ${options.timeoutMs / 1000}s`);
+      reject(err);
+      controller.abort(err);
+    }, options.timeoutMs);
+  });
+  let response = null;
+  try {
+    response = await Promise.race([
+      fetchFn(options.url, {
+        method: "GET",
+        headers: options.headers,
+        redirect: "error",
+        signal: controller.signal
+      }),
+      deadline
+    ]);
+    if (!response.ok) {
+      response.body?.cancel().catch(() => {});
+      return { kind: "http", status: response.status, statusText: response.statusText };
+    }
+    const payload = await readJsonBounded(response, deadline, options.maxBytes ?? 10 * 1024 * 1024);
+    return { kind: "ok", payload };
+  } catch (err) {
+    if (timedOut) {
+      return { kind: "timeout", message: `timed out after ${options.timeoutMs / 1000}s` };
+    }
+    if (response !== null) {
+      return { kind: "body", message: err.message };
+    }
+    const message = describeFetchError(err);
+    return { kind: /redirect/i.test(message) ? "redirect" : "network", message };
+  } finally {
+    clearTimeout(timer);
+  }
 }
 
 // src/models.ts
@@ -867,6 +914,8 @@ var CLAUDE_NON_INTERACTIVE_SUBCOMMANDS = new Set([
   "attach",
   "auth",
   "auto-mode",
+  "bridge",
+  "daemon",
   "doctor",
   "gateway",
   "import",
@@ -878,14 +927,35 @@ var CLAUDE_NON_INTERACTIVE_SUBCOMMANDS = new Set([
   "plugins",
   "project",
   "purge",
+  "rc",
+  "remote",
+  "remote-control",
   "respawn",
   "rm",
+  "sandbox",
+  "self-hosted-agent-proxy",
+  "self-hosted-runner",
   "setup-token",
   "stop",
+  "sync",
   "ultrareview",
   "update",
   "upgrade"
 ]);
+var CLAUDE_BEHAVES_AS_CONTEXT_TOKENS = 200000;
+function resolvePickerCapabilities(options) {
+  if (options.hasContextWindow) {
+    return { omitBehavesAs: true, contextTokens: null };
+  }
+  const wantsXhigh = options.effort?.trim().toLowerCase() === "xhigh";
+  return {
+    omitBehavesAs: wantsXhigh,
+    contextTokens: wantsXhigh && !options.compactDisabled ? CLAUDE_BEHAVES_AS_CONTEXT_TOKENS : null
+  };
+}
+function isClaudeSubcommand(arg) {
+  return arg !== undefined && CLAUDE_NON_INTERACTIVE_SUBCOMMANDS.has(arg);
+}
 var CLAUDE_VALUE_FLAGS = new Set([
   "--agent",
   "--agents",
@@ -1047,34 +1117,14 @@ async function runModelsCommand(options) {
   if (options.token) {
     headers.Authorization = `Bearer ${options.token}`;
   }
-  let response;
-  try {
-    response = await fetchFn(url, {
-      method: "GET",
-      headers,
-      redirect: "error",
-      signal: AbortSignal.timeout(15000)
-    });
-  } catch (err) {
-    stderr(`${program}: failed to fetch models from ${safeUrl}: ${stripControlChars(err.message)}
+  const result = await fetchJson({ url, headers, timeoutMs: 15000, fetchFn });
+  if (result.kind !== "ok") {
+    const detail = result.kind === "http" ? `HTTP ${result.status} ${result.statusText}` : result.message;
+    stderr(`${program}: ${result.kind === "body" ? "invalid JSON from" : "failed to fetch models from"} ${safeUrl}: ${stripControlChars(detail).trim()}
 `);
     return 1;
   }
-  if (!response.ok) {
-    const statusText = stripControlChars(response.statusText).trim();
-    const statusPart = statusText.length > 0 ? `HTTP ${response.status} ${statusText}` : `HTTP ${response.status}`;
-    stderr(`${program}: failed to fetch models from ${safeUrl}: ${statusPart}
-`);
-    return 1;
-  }
-  let payload;
-  try {
-    payload = await readJsonBounded(response);
-  } catch (err) {
-    stderr(`${program}: invalid JSON from ${safeUrl}: ${stripControlChars(err.message)}
-`);
-    return 1;
-  }
+  const payload = result.payload;
   const data = typeof payload === "object" && payload !== null && Array.isArray(payload.data) ? payload.data : null;
   if (data === null) {
     stderr(`${program}: unexpected response shape from ${safeUrl} (expected { data: [...] })
@@ -1142,7 +1192,7 @@ function shouldInjectClaudeModelPicker(claudeArgs, options) {
     }
     if (!checkedFirstPositional) {
       checkedFirstPositional = true;
-      if (CLAUDE_NON_INTERACTIVE_SUBCOMMANDS.has(arg)) {
+      if (isClaudeSubcommand(arg)) {
         return false;
       }
     }
@@ -1262,7 +1312,7 @@ function buildClaudeModelPickerData(models, options) {
     const ctx = formatContextLength(m.context_length);
     const description = (`Command Code · ${model}` + (ctx !== "-" ? ` · ${ctx} ctx` : "")).slice(0, 120);
     const row = { model, label, description };
-    if (!isClaudeModelId(model)) {
+    if (!options?.omitBehavesAs && !isClaudeModelId(model)) {
       row.behavesAs = CLAUDE_NON_CLAUDE_BEHAVES_AS;
     }
     return row;
@@ -1325,33 +1375,24 @@ async function fetchClaudeModelPickerData(options) {
   if (options.token) {
     headers.Authorization = `Bearer ${options.token}`;
   }
-  let response;
-  try {
-    response = await fetchFn(url, {
-      method: "GET",
-      headers,
-      redirect: "error",
-      signal: AbortSignal.timeout(options.timeoutMs ?? CLAUDE_MODEL_PICKER_TIMEOUT_MS)
-    });
-  } catch {
+  const result = await fetchJson({
+    url,
+    headers,
+    timeoutMs: options.timeoutMs ?? CLAUDE_MODEL_PICKER_TIMEOUT_MS,
+    fetchFn
+  });
+  if (result.kind !== "ok") {
     return null;
   }
-  if (!response.ok) {
-    return null;
-  }
-  let payload;
-  try {
-    payload = await readJsonBounded(response);
-  } catch {
-    return null;
-  }
+  const payload = result.payload;
   const data = typeof payload === "object" && payload !== null && Array.isArray(payload.data) ? payload.data : null;
   if (data === null) {
     return null;
   }
   return buildClaudeModelPickerData(data, {
     platform,
-    selectedModel: options.selectedModel
+    selectedModel: options.selectedModel,
+    omitBehavesAs: options.omitBehavesAs
   });
 }
 
@@ -1520,7 +1561,11 @@ function defaultRunCommand(cmd, args, env, stdin) {
     env: { ...env },
     input: stdin,
     encoding: "utf8",
-    stdio: [stdin !== undefined ? "pipe" : "ignore", "pipe", "ignore"],
+    stdio: [
+      stdin !== undefined ? "pipe" : "ignore",
+      "pipe",
+      cmd === "secret-tool" ? "pipe" : "ignore"
+    ],
     timeout: SECRET_CMD_TIMEOUT_MS,
     windowsHide: true
   });
@@ -1528,6 +1573,7 @@ function defaultRunCommand(cmd, args, env, stdin) {
   return {
     status: result.status,
     stdout: result.stdout ?? "",
+    stderr: result.stderr ?? "",
     error: result.error,
     timedOut: code === "ETIMEDOUT"
   };
@@ -1917,7 +1963,13 @@ function storeToken(rawToken, options = {}) {
     const passRes = runCommand("pass", ["insert", "-f", "-e", "--", passEntry], env, `${clean}
 `);
     if (passRes.error === undefined && passRes.status === 0) {
-      return { ok: true, source: `pass(${passEntry})` };
+      return {
+        ok: true,
+        source: `pass(${passEntry})`,
+        ...isEnoent(stRes.error) ? {} : {
+          note: "secret-tool did not accept the token; if an older one is stored there it takes precedence over pass (check with `auth status`)."
+        }
+      };
     }
     if (stRes.timedOut || passRes.timedOut) {
       return {
@@ -2030,6 +2082,7 @@ function clearToken(options = {}) {
     const passEntry = getEnvValue(env, "COMMAND_CODE_PASS_ENTRY", platform) || DEFAULT_PASS_ENTRY;
     const removed = [];
     const errors = [];
+    let unchecked = "";
     if (hasExplicitAccount || account.length > 0) {
       const scopedAttrs = [
         "application",
@@ -2050,6 +2103,11 @@ function clearToken(options = {}) {
           removed.push(`secret-tool(application=${SECRET_APP_ATTR},service=${service},account=${account})`);
         } else {
           errors.push(`failed to clear secret-tool(application=${SECRET_APP_ATTR},service=${service},account=${account})`);
+        }
+      } else {
+        const reason = /^secret-tool: (.+)$/m.exec(existing.stderr ?? "")?.[1];
+        if (reason !== undefined) {
+          unchecked = `could not check secret-tool: ${reason}`;
         }
       }
     }
@@ -2078,7 +2136,13 @@ function clearToken(options = {}) {
       return { ok: false, message: errors.join("; ") };
     }
     if (removed.length > 0) {
-      return { ok: true, message: `removed token from ${removed.join(", ")}` };
+      return {
+        ok: true,
+        message: `removed token from ${removed.join(", ")}${unchecked ? ` (${unchecked})` : ""}`
+      };
+    }
+    if (unchecked) {
+      return { ok: false, message: unchecked };
     }
     return { ok: true, message: "no stored Linux secret entry found" };
   }
@@ -2432,6 +2496,12 @@ function buildCodexConfigArgs(options) {
   for (const hdr of options.headers.envHeaders) {
     args.push("-c", `${prefix}.env_http_headers.${tomlKeySegment(hdr.name)}=${tomlBasicString(hdr.envVar)}`);
   }
+  for (const envVar of [
+    CODEX_API_KEY_ENV,
+    ...options.headers.envHeaders.map((hdr) => hdr.envVar)
+  ]) {
+    args.push("-c", `shell_environment_policy.set.${envVar}=""`);
+  }
   if (options.model !== null) {
     args.push("-c", `model=${tomlBasicString(options.model)}`);
   }
@@ -2484,7 +2554,7 @@ function formatCodexDryRun(options) {
     headerLine,
     `# token source: ${stripControlChars(options.tokenSource)}`,
     `${CODEX_API_KEY_ENV}='<redacted>'`,
-    `unset ${UNSET_CODEX_CHILD_ENV_VARS.join(" ")}`
+    `unset ${[...UNSET_CODEX_CHILD_ENV_VARS, ...TOKEN_ENV_VARS, "COMMAND_CODE_CUSTOM_HEADERS"].join(" ")}`
   ];
   if (options.modelCatalogNote) {
     lines.push("# interactive /model picker: fetches /v1/models and passes temp model_catalog_json on TTY launch (disable with CCMD_NO_MODEL_PICKER=1)");
@@ -2703,7 +2773,7 @@ function scanCodexTomlFiles(candidates, platform = process.platform) {
         multilineDelim = "'''";
       }
       if (section === "") {
-        if (key === "openai_base_url" || key === "model_provider" || key === "profile" || key === "chatgpt_base_url" || key === "model_catalog_json" || key === "model_providers" || key === "profiles" || key.startsWith(`model_providers.${CODEX_PROVIDER_ID}.`) || key.startsWith("model_providers.command_code.") || key.startsWith("profiles.")) {
+        if (key === "openai_base_url" || key === "model_provider" || key === "profile" || key === "chatgpt_base_url" || key === "model_catalog_json" || key === "model_providers" || key === "profiles" || key === `model_providers.${CODEX_PROVIDER_ID}` || key.startsWith(`model_providers.${CODEX_PROVIDER_ID}.`) || key === "model_providers.command_code" || key.startsWith("model_providers.command_code.") || key.startsWith("profiles.")) {
           hits.add(safeKey);
         }
       } else if (section === "model_providers") {
@@ -3106,27 +3176,14 @@ async function prepareCodexModelCatalogFile(options) {
     platform,
     signal: bundledAbort.signal
   });
-  const fetchPromise = (async () => {
-    try {
-      const response = await fetchFn(url, {
-        method: "GET",
-        headers,
-        redirect: "error",
-        signal: AbortSignal.timeout(options.timeoutMs ?? CODEX_MODEL_CATALOG_TIMEOUT_MS)
-      });
-      if (!response.ok) {
-        return null;
-      }
-      const payload = await readJsonBounded(response);
-      if (typeof payload === "object" && payload !== null && Array.isArray(payload.data)) {
-        return payload.data;
-      }
-      return null;
-    } catch {
-      return null;
-    }
-  })();
-  const data = await fetchPromise;
+  const result = await fetchJson({
+    url,
+    headers,
+    timeoutMs: options.timeoutMs ?? CODEX_MODEL_CATALOG_TIMEOUT_MS,
+    fetchFn
+  });
+  const payload = result.kind === "ok" ? result.payload : null;
+  const data = typeof payload === "object" && payload !== null && Array.isArray(payload.data) ? payload.data : null;
   if (data === null) {
     bundledAbort.abort();
     await bundledPromise;
@@ -3182,8 +3239,8 @@ Usage:
   cxmd completions <bash|zsh|fish|powershell|pwsh>
 
 Launch OpenAI Codex CLI routed through Command Code's /v1/responses endpoint
-purely via in-memory \`-c\` overrides without modifying ~/.codex/config.toml or
-~/.codex/auth.json. Equivalent to \`ccmd codex\`.
+purely via in-memory \`-c\` overrides. cxmd itself does not edit ~/.codex/config.toml
+or ~/.codex/auth.json. Equivalent to \`ccmd codex\`.
 
 Note: cxmd stops parsing its own flags at the first Codex argument, so place
 cxmd options before Codex subcommands or flags. A leading \`--\` is stripped;
@@ -3206,7 +3263,8 @@ Usage:
   cxmd [codex-launcher-options] [--] [codex-args...]
 
 Launch Codex CLI routed through Command Code's /v1/responses endpoint purely via
-in-memory \`-c\` overrides without modifying ~/.codex/config.toml or ~/.codex/auth.json.
+in-memory \`-c\` overrides. ccmd itself does not edit ~/.codex/config.toml or
+~/.codex/auth.json.
 \`cxmd\` is the direct shorthand for \`ccmd codex\`.
 
 Note: ccmd stops parsing its own flags at the first Codex argument, so place
@@ -3264,7 +3322,15 @@ Environment & Isolation:
                            non-interactive subcommands, or CCMD_NO_MODEL_PICKER=1
                            is set), fetches Command Code's /responses models and
                            passes a temporary model_catalog_json via -c (cleaned
-                           up on exit; never modifies ~/.codex).
+                           up on exit). Enter in /model makes Codex save the
+                           choice to ~/.codex/config.toml, where plain \`codex\`
+                           uses it too; press \`s\` on the reasoning screen to
+                           switch for this session only.
+  Shell commands           Blanks ${CODEX_API_KEY_ENV} and ${CODEX_HEADER_ENV_PREFIX}*
+                           in commands Codex runs (shell_environment_policy.set.*).
+                           Hooks and notify programs still receive them. Your own
+                           -c shell_environment_policy={...} or .set={...} removes
+                           this; use -c shell_environment_policy.set.NAME=...
   Privacy & auth isolation Sets cli_auth_credentials_store="ephemeral",
                            analytics.enabled=false, feedback.enabled=false,
                            check_for_update_on_startup=false,
@@ -3840,6 +3906,9 @@ function openBrowserUrl(url, platform = process4.platform, env = process4.env) {
       return false;
     }
     res = spawnSync3(xdgOpen, [url], { env, stdio: "ignore", timeout: 5000 });
+    if (res.error?.code === "ETIMEDOUT") {
+      return true;
+    }
   } else if (platform === "win32") {
     const rundll32 = resolveWindowsSystemExecutable("System32\\rundll32.exe", env);
     res = spawnSync3(rundll32, ["url.dll,FileProtocolHandler", url], {
@@ -4015,14 +4084,15 @@ async function readSecretFromStream(stdin = process4.stdin, stderr = process4.st
         }
         if (ch === "" || ch === "\b") {
           if (buffer.length > 0) {
-            buffer = buffer.slice(0, -1);
+            buffer = Array.from(buffer).slice(0, -1).join("");
           }
           continue;
         }
-        const code = ch.charCodeAt(0);
-        if (code >= 32 && code <= 126) {
-          buffer += ch;
+        if (ch === "\x15") {
+          buffer = "";
+          continue;
         }
+        buffer += ch;
       }
     };
     process4.once("SIGTERM", onTerm);
@@ -4079,6 +4149,10 @@ async function runAuthCommand(subcommand, options = {}) {
     }
     stdout(`Imported Command Code token from ${stripControlChars(fromCmd.source)} into ${stripControlChars(stored.source)}
 `);
+    if (stored.note !== undefined) {
+      stderr(`${program}: note: ${stored.note}
+`);
+    }
     const activeEnvVar = getActiveTokenEnvVar(env, platform);
     if (activeEnvVar !== null) {
       stderr(`${program}: note: ${activeEnvVar} is currently set in your environment and will take precedence over the stored token until unset.
@@ -4114,6 +4188,10 @@ async function runAuthCommand(subcommand, options = {}) {
     }
     stdout(`Stored Command Code token in ${stored.source}
 `);
+    if (stored.note !== undefined) {
+      stderr(`${program}: note: ${stored.note}
+`);
+    }
     const activeEnvVar = getActiveTokenEnvVar(env, platform);
     if (activeEnvVar !== null) {
       stderr(`${program}: note: ${activeEnvVar} is currently set in your environment and will take precedence over the stored token until unset.
@@ -4125,10 +4203,10 @@ async function runAuthCommand(subcommand, options = {}) {
   if (!cleared.ok) {
     stderr(`${program}: ${stripControlChars(cleared.message)}
 `);
-    return 1;
-  }
-  stdout(`${stripControlChars(cleared.message)}
+  } else {
+    stdout(`${stripControlChars(cleared.message)}
 `);
+  }
   const remaining = resolveToken(options);
   if (remaining !== null) {
     const safeSource = stripControlChars(remaining.source);
@@ -4144,7 +4222,7 @@ async function runAuthCommand(subcommand, options = {}) {
 `);
     }
   }
-  return 0;
+  return cleared.ok ? 0 : 1;
 }
 
 // src/completions.ts
@@ -4158,7 +4236,8 @@ Examples:
   # Bash:
   eval "$(${program} completions bash)"
 
-  # Zsh:
+  # Zsh (skip the first line if your ~/.zshrc already runs compinit):
+  autoload -Uz compinit && compinit
   eval "$(${program} completions zsh)"
 
   # Fish:
@@ -4419,6 +4498,7 @@ _cxmd() {
 }
 (( $+functions[compdef] )) && compdef _ccmd ccmd
 (( $+functions[compdef] )) && compdef _cxmd cxmd
+(( $+functions[compdef] )) || print -u2 "ccmd: zsh completions need compinit; run 'autoload -Uz compinit && compinit' first"
 `;
     case "fish":
       return `# fish completion for ccmd and cxmd
@@ -4641,7 +4721,8 @@ Note: To run ${forwardLabel} own doctor command, use:
 function tokenFingerprint(token) {
   return createHash("sha256").update(token, "utf8").digest("hex").slice(0, 8);
 }
-function defaultGetBinaryVersion(binaryPath, platform, env) {
+var VERSION_TIMEOUT_MS = 5000;
+function getBinaryVersion(binaryPath, platform, env, timeoutMs = VERSION_TIMEOUT_MS) {
   let command = binaryPath;
   let args = ["--version"];
   let windowsVerbatimArguments = false;
@@ -4651,8 +4732,8 @@ function defaultGetBinaryVersion(binaryPath, platform, env) {
       command = cmdSpawn.command;
       args = cmdSpawn.args;
       windowsVerbatimArguments = true;
-    } catch {
-      return null;
+    } catch (err) {
+      return { status: "fail", detail: err.message };
     }
   }
   const res = spawnSync4(command, args, {
@@ -4660,15 +4741,41 @@ function defaultGetBinaryVersion(binaryPath, platform, env) {
     stdio: ["ignore", "pipe", "pipe"],
     shell: false,
     windowsVerbatimArguments,
-    timeout: 5000,
+    timeout: timeoutMs,
     windowsHide: true,
     env
   });
+  const code = res.error?.code;
+  if (code === "ETIMEDOUT") {
+    return { status: "warn", detail: `--version did not finish within ${timeoutMs / 1000}s` };
+  }
   if (res.error !== undefined || res.status !== 0) {
-    return null;
+    return {
+      status: "fail",
+      detail: `--version failed: ${code ?? (res.status === null ? `killed by ${res.signal}` : `exit ${res.status}`)}`
+    };
   }
   const firstLine = (res.stdout || res.stderr || "").trim().split(/\r?\n/)[0];
   return firstLine && firstLine.length > 0 ? firstLine : null;
+}
+function checkBinary(name, binaryPath, version, minimum, upgradeHint) {
+  if (version !== null && typeof version === "object") {
+    return {
+      name,
+      status: version.status,
+      detail: `${binaryPath} (${stripControlChars(version.detail)})`,
+      remediation: version.status === "fail" ? `Run \`${binaryPath} --version\` to see the error, then reinstall it.` : `Run \`${binaryPath} --version\`; if it finishes, ignore this.`
+    };
+  }
+  if (version && isOlderSemver(version, minimum)) {
+    return {
+      name,
+      status: "warn",
+      detail: `${binaryPath} (${version}; tested minimum is >= ${minimum})`,
+      remediation: upgradeHint
+    };
+  }
+  return { name, status: "ok", detail: version ? `${binaryPath} (${version})` : binaryPath };
 }
 function parseSemver(raw) {
   const match = /(\d+)\.(\d+)\.(\d+)/.exec(raw);
@@ -4723,24 +4830,36 @@ function isConflictingSettingsEnvKey(key) {
   }
   return upper.startsWith("ANTHROPIC_") && upper.endsWith("_BASE_URL") || upper.startsWith("CLAUDE_CODE_USE_");
 }
+function findMainGitRoot(cwd) {
+  let dir = path5.resolve(cwd);
+  while (!fs5.existsSync(path5.join(dir, ".git"))) {
+    const parent = path5.dirname(dir);
+    if (parent === dir) {
+      return null;
+    }
+    dir = parent;
+  }
+  try {
+    const link = fs5.readFileSync(path5.join(dir, ".git"), "utf8");
+    const gitDir = path5.resolve(dir, link.replace(/^gitdir:\s*/, "").trim());
+    const common = path5.resolve(gitDir, fs5.readFileSync(path5.join(gitDir, "commondir"), "utf8").trim());
+    if (path5.basename(common) === ".git") {
+      return path5.dirname(common);
+    }
+  } catch {}
+  return dir;
+}
 function scanClaudeSettingsConflicts(homeDir, cwd, env = process6.env, platform = process6.platform) {
   const claudeConfigDir = getEnvValue(env, "CLAUDE_CONFIG_DIR", platform);
   const userConfigDir = claudeConfigDir && claudeConfigDir.length > 0 ? claudeConfigDir : path5.join(homeDir, ".claude");
   const candidates = [
     path5.join(userConfigDir, "settings.json"),
-    path5.join(userConfigDir, "settings.local.json")
+    path5.join(cwd, ".claude", "settings.json"),
+    path5.join(cwd, ".claude", "settings.local.json")
   ];
-  let dir = path5.resolve(cwd);
-  for (;; ) {
-    candidates.push(path5.join(dir, ".claude", "settings.json"), path5.join(dir, ".claude", "settings.local.json"));
-    if (fs5.existsSync(path5.join(dir, ".git"))) {
-      break;
-    }
-    const parent = path5.dirname(dir);
-    if (parent === dir) {
-      break;
-    }
-    dir = parent;
+  const gitRoot = platform === "win32" ? null : findMainGitRoot(cwd);
+  if (gitRoot !== null && gitRoot !== path5.resolve(homeDir)) {
+    candidates.push(path5.join(gitRoot, ".claude", "settings.local.json"));
   }
   if (platform === "darwin") {
     candidates.push("/Library/Application Support/ClaudeCode/managed-settings.json");
@@ -4766,7 +4885,7 @@ function scanClaudeSettingsConflicts(homeDir, cwd, env = process6.env, platform 
     }
     let parsed;
     try {
-      parsed = JSON.parse(raw);
+      parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
     } catch {
       continue;
     }
@@ -4839,22 +4958,8 @@ async function runDoctorCommand(options) {
         remediation: "Install OpenAI Codex CLI (`npm i -g @openai/codex`) or add it to PATH."
       });
     } else {
-      const getVer = options.getCodexVersionFn ?? ((p) => defaultGetBinaryVersion(p, platform, env));
-      const ver = getVer(codexPath);
-      if (ver && isOlderSemver(ver, TESTED_MIN_CODEX_VERSION)) {
-        checks.push({
-          name: "codex",
-          status: "warn",
-          detail: `${codexPath} (${ver}; tested minimum is >= ${TESTED_MIN_CODEX_VERSION})`,
-          remediation: "Upgrade OpenAI Codex CLI if inline -c isolation flags are unsupported."
-        });
-      } else {
-        checks.push({
-          name: "codex",
-          status: "ok",
-          detail: ver ? `${codexPath} (${ver})` : codexPath
-        });
-      }
+      const getVer = options.getCodexVersionFn ?? ((p) => getBinaryVersion(p, platform, env));
+      checks.push(checkBinary("codex", codexPath, getVer(codexPath), TESTED_MIN_CODEX_VERSION, "Upgrade OpenAI Codex CLI if inline -c isolation flags are unsupported."));
     }
     const conflicts = findConflictingEnvVars(env, platform, UNSET_CODEX_CHILD_ENV_VARS);
     if (conflicts.length === 0) {
@@ -4903,22 +5008,8 @@ async function runDoctorCommand(options) {
         remediation: "Install Claude Code or add its directory to PATH."
       });
     } else {
-      const getVer = options.getClaudeVersionFn ?? ((p) => defaultGetBinaryVersion(p, platform, env));
-      const ver = getVer(claudePath);
-      if (ver && isOlderSemver(ver, TESTED_MIN_CLAUDE_VERSION)) {
-        checks.push({
-          name: "claude",
-          status: "warn",
-          detail: `${claudePath} (${ver}; tested minimum is >= ${TESTED_MIN_CLAUDE_VERSION})`,
-          remediation: "Upgrade Claude Code if host-managed isolation env vars are ignored."
-        });
-      } else {
-        checks.push({
-          name: "claude",
-          status: "ok",
-          detail: ver ? `${claudePath} (${ver})` : claudePath
-        });
-      }
+      const getVer = options.getClaudeVersionFn ?? ((p) => getBinaryVersion(p, platform, env));
+      checks.push(checkBinary("claude", claudePath, getVer(claudePath), TESTED_MIN_CLAUDE_VERSION, "Upgrade Claude Code if host-managed isolation env vars are ignored."));
     }
     const conflicts = findConflictingEnvVars(env, platform, UNSET_CHILD_ENV_VARS);
     if (conflicts.length === 0) {
@@ -4972,75 +5063,52 @@ async function runDoctorCommand(options) {
     if (resolved !== null) {
       headers.Authorization = `Bearer ${resolved.token}`;
     }
-    let response = null;
-    try {
-      response = await fetchFn(url, {
-        method: "GET",
-        headers,
-        redirect: "error",
-        signal: AbortSignal.timeout(15000)
-      });
-    } catch (err) {
-      checks.push({
-        name: "provider",
-        status: "fail",
-        detail: `${safeUrl} unreachable: ${stripControlChars(err.message)}`,
-        remediation: "Check network access or COMMAND_CODE_BASE_URL."
-      });
-    }
-    if (response !== null) {
-      if (!response.ok) {
+    const result = await fetchJson({ url, headers, timeoutMs: 15000, fetchFn });
+    if (result.kind !== "ok") {
+      const fail = (detail, remediation) => {
         checks.push({
           name: "provider",
           status: "fail",
-          detail: `${safeUrl} returned HTTP ${response.status} ${stripControlChars(response.statusText)}`.trim(),
-          remediation: "Check COMMAND_CODE_BASE_URL and your token."
+          detail: `${safeUrl} ${stripControlChars(detail)}`.trim(),
+          remediation
         });
+      };
+      if (result.kind === "http") {
+        fail(`returned HTTP ${result.status} ${result.statusText}`, "Check COMMAND_CODE_BASE_URL and your token.");
+      } else if (result.kind === "body") {
+        fail(`returned invalid JSON: ${result.message}`, "Check COMMAND_CODE_BASE_URL — the endpoint did not return JSON.");
+      } else if (result.kind === "redirect") {
+        fail("redirected, and redirects are not followed", "Set COMMAND_CODE_BASE_URL to the final URL.");
       } else {
-        let payload;
-        let jsonOk = false;
-        try {
-          payload = await readJsonBounded(response);
-          jsonOk = true;
-        } catch (err) {
-          checks.push({
-            name: "provider",
-            status: "fail",
-            detail: `${safeUrl} returned invalid JSON: ${stripControlChars(err.message)}`,
-            remediation: "Check COMMAND_CODE_BASE_URL — the endpoint did not return JSON."
-          });
-        }
-        if (jsonOk) {
-          if (typeof payload === "object" && payload !== null && Array.isArray(payload.data)) {
-            const list = payload.data;
-            let countLabel = "";
-            if (target === "codex") {
-              const respCount = filterModels(list, "codex").length;
-              countLabel = `${respCount} /responses-compatible model(s)`;
-            } else {
-              const msgCount = filterModels(list, "claude").length;
-              const hasResp = list.some((m) => typeof m === "object" && m !== null && Array.isArray(m.supported_endpoints) && m.supported_endpoints.includes("/responses"));
-              if (hasResp) {
-                const respCount = filterModels(list, "codex").length;
-                countLabel = `${msgCount} /messages, ${respCount} /responses model(s)`;
-              } else {
-                countLabel = `${msgCount} /messages-compatible model(s)`;
-              }
-            }
-            checks.push({
-              name: "provider",
-              status: insecureHttp ? "warn" : "ok",
-              detail: insecureHttp ? `${safeUrl} reachable (${countLabel}; warning: non-HTTPS URL)` : `${safeUrl} reachable (${countLabel})`
-            });
-          } else {
-            checks.push({
-              name: "provider",
-              status: "warn",
-              detail: `${safeUrl} reachable (unexpected JSON shape)`
-            });
-          }
+        fail(result.kind === "timeout" ? result.message : `unreachable: ${result.message}`, "Check network access or COMMAND_CODE_BASE_URL.");
+      }
+    } else if (typeof result.payload === "object" && result.payload !== null && Array.isArray(result.payload.data)) {
+      const list = result.payload.data;
+      let countLabel = "";
+      if (target === "codex") {
+        const respCount = filterModels(list, "codex").length;
+        countLabel = `${respCount} /responses-compatible model(s)`;
+      } else {
+        const msgCount = filterModels(list, "claude").length;
+        const hasResp = list.some((m) => typeof m === "object" && m !== null && Array.isArray(m.supported_endpoints) && m.supported_endpoints.includes("/responses"));
+        if (hasResp) {
+          const respCount = filterModels(list, "codex").length;
+          countLabel = `${msgCount} /messages, ${respCount} /responses model(s)`;
+        } else {
+          countLabel = `${msgCount} /messages-compatible model(s)`;
         }
       }
+      checks.push({
+        name: "provider",
+        status: insecureHttp ? "warn" : "ok",
+        detail: insecureHttp ? `${safeUrl} reachable (${countLabel}; warning: non-HTTPS URL)` : `${safeUrl} reachable (${countLabel})`
+      });
+    } else {
+      checks.push({
+        name: "provider",
+        status: "warn",
+        detail: `${safeUrl} reachable (unexpected JSON shape)`
+      });
     }
   }
   const ok = !checks.some((c) => c.status === "fail");
@@ -5086,8 +5154,8 @@ Usage:
   ccmd completions <bash|zsh|fish|powershell|pwsh>
 
 Launch Claude Code (\`ccmd\` / \`ccmd claude\`) or OpenAI Codex CLI (\`cxmd\` /
-\`ccmd codex\`) routed through a Command Code subscription without modifying
-~/.claude or ~/.codex.
+\`ccmd codex\`) routed through a Command Code subscription. ccmd itself does not
+edit ~/.claude or ~/.codex.
 
 Note: ccmd stops parsing its own flags at the first upstream argument, so
 place ccmd options before Claude/Codex arguments. A leading \`--\` is stripped;
@@ -5111,6 +5179,7 @@ Subcommands:
 Claude Code Options:
   --model <id>     Set ANTHROPIC_MODEL for this run. Non-Claude model IDs
                    automatically pin all model tiers and subagents to <id>.
+                   \`default\` means Claude Code's own default model.
   --model=<id>     Same as --model <id>.
   --haiku <id>     Override ANTHROPIC_DEFAULT_HAIKU_MODEL for this run.
   --haiku=<id>     Same as --haiku <id>.
@@ -5121,6 +5190,9 @@ Claude Code Options:
   --context-window <size>
                    Explicitly set CLAUDE_CODE_MAX_CONTEXT_TOKENS (e.g., 200k,
                    1m, 1000000). Opt-in; also via COMMAND_CODE_MAX_CONTEXT_TOKENS.
+                   Use it for non-Claude models whose window is not 200k.
+                   Claude Code ignores it for the Claude models it knows
+                   unless DISABLE_COMPACT is set.
   --context-window=<size>
                    Same as --context-window <size>.
   --effort <level> Set CLAUDE_CODE_EFFORT_LEVEL (low, medium, high, xhigh, max).
@@ -5148,7 +5220,9 @@ Environment & Host Isolation (Claude Code):
                           when --zdr or CMD_ZDR=1 is set.
   CLAUDE_CODE_MAX_CONTEXT_TOKENS
                           Set only when --context-window or
-                          COMMAND_CODE_MAX_CONTEXT_TOKENS is specified.
+                          COMMAND_CODE_MAX_CONTEXT_TOKENS is specified, or to
+                          200000 in interactive sessions with xhigh effort
+                          (unless DISABLE_COMPACT is set).
   CLAUDE_CODE_AUTO_COMPACT_WINDOW
                           Set to min(maxContextTokens, 1000000) when >= 100k
                           and unset in the caller environment.
@@ -5207,7 +5281,7 @@ Quick Start:
 `;
 }
 // package.json
-var version = "0.1.1";
+var version = "0.1.2";
 
 // src/version.ts
 var VERSION = version;
@@ -5544,6 +5618,13 @@ async function main() {
     spawnWithSignals(codexPath, [...configArgs, ...parsed.codexArgs], childEnv, "codex", program, catalog?.cleanup);
     return;
   }
+  if (parsed.model === "default") {
+    parsed.model = null;
+    deleteEnvKeyCaseAware(process7.env, "ANTHROPIC_MODEL", process7.platform);
+    if (!isClaudeSubcommand(parsed.claudeArgs[0])) {
+      parsed.claudeArgs = ["--model", "default", ...parsed.claudeArgs];
+    }
+  }
   const autoCompactWindow = resolveAutoCompactWindow(contextWindow.value, process7.env, process7.platform);
   let customHeaders;
   try {
@@ -5554,6 +5635,12 @@ async function main() {
     process7.exitCode = 2;
     return;
   }
+  const selectedModel = parsed.model ?? getEnvValue(process7.env, "ANTHROPIC_MODEL", process7.platform) ?? null;
+  const pickerCapabilities = resolvePickerCapabilities({
+    effort: parsed.effort ?? getEnvValue(process7.env, "CLAUDE_CODE_EFFORT_LEVEL", process7.platform) ?? null,
+    hasContextWindow: contextWindow.value !== null || Number.parseInt(getEnvValue(process7.env, "CLAUDE_CODE_MAX_CONTEXT_TOKENS", process7.platform) ?? "", 10) > 0,
+    compactDisabled: /^(1|true|yes|on)$/i.test(getEnvValue(process7.env, "DISABLE_COMPACT", process7.platform)?.trim() ?? "")
+  });
   if (parsed.dryRun) {
     process7.stdout.write(formatDryRun({
       tokenSource: resolved.source,
@@ -5570,6 +5657,7 @@ async function main() {
       autoCompactWindow,
       inheritedAutoCompactWindow: getEnvValue(process7.env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW", process7.platform),
       inheritedModel: getEnvValue(process7.env, "ANTHROPIC_MODEL", process7.platform),
+      inheritedDefaultModel: getEnvValue(process7.env, "ANTHROPIC_DEFAULT_MODEL", process7.platform),
       inheritedAutoModeServer: getEnvValue(process7.env, "CLAUDE_CODE_AUTO_MODE_SERVER", process7.platform),
       secureStorageDir: resolveClaudeSecureStorageDir(process7.env, process7.platform),
       inheritedSecureStorageDir: getEnvValue(process7.env, "CLAUDE_SECURESTORAGE_CONFIG_DIR", process7.platform),
@@ -5590,6 +5678,7 @@ async function main() {
         stdinIsTTY: true,
         stdoutIsTTY: true
       }),
+      pickerContextTokens: pickerCapabilities.contextTokens,
       claudeArgs: parsed.claudeArgs
     }));
     process7.exitCode = 0;
@@ -5623,15 +5712,18 @@ async function main() {
     stdinIsTTY: Boolean(process7.stdin.isTTY),
     stdoutIsTTY: Boolean(process7.stdout.isTTY)
   })) {
-    const selectedModel = parsed.model ?? getEnvValue(process7.env, "ANTHROPIC_MODEL", process7.platform) ?? null;
     const pickerData = await fetchClaudeModelPickerData({
       baseUrl,
       token: resolved.token,
       selectedModel,
+      omitBehavesAs: pickerCapabilities.omitBehavesAs,
       env: process7.env,
       platform: process7.platform
     });
     if (pickerData !== null) {
+      if (pickerCapabilities.contextTokens !== null) {
+        setEnvCaseAware(childEnv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS", String(pickerCapabilities.contextTokens), process7.platform);
+      }
       if (!hasEnvKey(process7.env, "ANTHROPIC_DEFAULT_MODEL", process7.platform)) {
         setEnvCaseAware(childEnv, "ANTHROPIC_DEFAULT_MODEL", pickerData.defaultModel, process7.platform);
       }
@@ -5655,6 +5747,12 @@ async function main() {
   }
   spawnWithSignals(claudePath, launchArgs, childEnv, "claude", program, pickerCleanup);
 }
+process7.stdout.on("error", (err) => {
+  if (err.code === "EPIPE") {
+    process7.exit();
+  }
+  throw err;
+});
 main().catch((err) => {
   const program = detectProgramName();
   process7.stderr.write(`${program}: ${err?.message ?? String(err)}

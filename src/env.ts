@@ -128,14 +128,22 @@ export function getEnvValue(
 
 export function redactUrlCredentials(rawUrl: string): string {
   try {
-    const parsed = new URL(rawUrl);
-    if (parsed.username.length > 0 || parsed.password.length > 0) {
-      return `${parsed.protocol}//<redacted>@${parsed.host}${parsed.pathname}${parsed.search}${parsed.hash}`;
+    const { protocol, username, password, hostname } = new URL(rawUrl);
+    // In "https://user:12/rest@host" the host parses as "user", so an "@" further
+    // along is only trusted when the host looks like a real one.
+    const plausibleHost = /[.:]/.test(hostname) || hostname === "localhost";
+    if (
+      /^https?:$/.test(protocol) &&
+      username === "" &&
+      password === "" &&
+      (plausibleHost || !rawUrl.includes("@"))
+    ) {
+      return rawUrl;
     }
-    return rawUrl;
-  } catch {
-    return rawUrl.replace(/:\/\/[^/?#]+@/, "://<redacted>@");
-  }
+  } catch {}
+  // Has credentials, or is not a usable http(s) URL (missing scheme, unescaped "/"
+  // or "#" in the password): hide everything before the last "@".
+  return rawUrl.replace(/^([a-z][a-z0-9+.-]*:\/\/)?.*@/is, "$1<redacted>@");
 }
 
 export function stripControlChars(text: string): string {
@@ -527,15 +535,18 @@ export function parseCustomHeaderLines(
     return [];
   }
   const result: Array<{ name: string; value: string }> = [];
-  for (const rawLine of raw.split("\n")) {
+  for (const [idx, rawLine] of raw.split("\n").entries()) {
     const line = rawLine.replace(/\r$/, "").trim();
     if (line.length === 0) {
       continue;
     }
     const colonIdx = line.indexOf(":");
     if (colonIdx === -1) {
-      result.push({ name: line, value: "" });
-      continue;
+      // Never skip it: a mistyped "x-cmd-zdr=1" must not launch without ZDR. The
+      // line is not echoed because it may be a pasted secret.
+      throw new Error(
+        `line ${idx + 1} of COMMAND_CODE_CUSTOM_HEADERS has no ':' (expected 'Name: value')`,
+      );
     }
     result.push({
       name: line.slice(0, colonIdx).trim(),
@@ -584,7 +595,7 @@ export function resolveCustomHeaders(
     nonZdr.push(h);
   }
   const lines = nonZdr.map((h) =>
-    h.value.length > 0 ? `${h.name}: ${h.value}` : h.name,
+    h.value.length > 0 ? `${h.name}: ${h.value}` : `${h.name}:`,
   );
   if (enableZdr) {
     lines.push("x-cmd-zdr: 1");
@@ -939,12 +950,14 @@ export interface FormatDryRunOptions {
   autoCompactWindow?: number | null;
   inheritedAutoCompactWindow?: string;
   inheritedModel?: string;
+  inheritedDefaultModel?: string;
   inheritedAutoModeServer?: string;
   secureStorageDir?: string | null;
   inheritedSecureStorageDir?: string;
   inheritedTiers?: Partial<Record<keyof ModelTierOverrides, string>>;
   customHeaders?: string | null;
   modelPickerNote?: boolean;
+  pickerContextTokens?: number | null;
   claudeArgs: readonly string[];
 }
 
@@ -1007,6 +1020,10 @@ export function formatDryRun(options: FormatDryRunOptions): string {
     lines.push(
       `CLAUDE_CODE_MAX_CONTEXT_TOKENS=${shellQuote(options.inheritedMaxContextTokens)}  # (inherited)`,
     );
+  } else if (options.modelPickerNote && options.pickerContextTokens) {
+    lines.push(
+      `CLAUDE_CODE_MAX_CONTEXT_TOKENS=${options.pickerContextTokens}  # (interactive launch with xhigh; set --context-window to change)`,
+    );
   }
 
   if (options.autoCompactWindow !== undefined && options.autoCompactWindow !== null) {
@@ -1033,6 +1050,12 @@ export function formatDryRun(options: FormatDryRunOptions): string {
   } else if (options.inheritedModel !== undefined && options.inheritedModel.length > 0) {
     lines.push(
       `ANTHROPIC_MODEL=${shellQuote(options.inheritedModel)}  # (inherited)`,
+    );
+  }
+
+  if (options.inheritedDefaultModel !== undefined && options.inheritedDefaultModel.length > 0) {
+    lines.push(
+      `ANTHROPIC_DEFAULT_MODEL=${shellQuote(options.inheritedDefaultModel)}  # (inherited)`,
     );
   }
 
@@ -1187,39 +1210,111 @@ export function resolveClaudeExecutable(
   return null;
 }
 
-export async function readJsonBounded(
+async function readJsonBounded(
   response: Response,
-  maxBytes = 10 * 1024 * 1024,
+  deadline: Promise<never>,
+  maxBytes: number,
 ): Promise<unknown> {
   if (!response.body) {
-    const text = await response.text();
-    if (Buffer.byteLength(text, "utf8") > maxBytes) {
-      throw new Error(`response body exceeded ${maxBytes} bytes`);
-    }
-    return JSON.parse(text);
+    return JSON.parse(await Promise.race([response.text(), deadline]));
   }
   const reader = response.body.getReader();
   const chunks: Uint8Array[] = [];
   let total = 0;
+  let complete = false;
   try {
     for (;;) {
-      const { done, value } = await reader.read();
+      const { done, value } = await Promise.race([reader.read(), deadline]);
       if (done) {
         break;
       }
-      if (value) {
-        total += value.byteLength;
-        if (total > maxBytes) {
-          try {
-            await reader.cancel();
-          } catch {}
-          throw new Error(`response body exceeded ${maxBytes} bytes`);
-        }
-        chunks.push(value);
+      total += value.byteLength;
+      if (total > maxBytes) {
+        throw new Error(`response body exceeded ${maxBytes} bytes`);
       }
+      chunks.push(value);
     }
+    complete = true;
   } finally {
+    if (!complete) {
+      // Closes the connection so it cannot keep the process alive. Not awaited:
+      // a stuck peer must not delay the error.
+      reader.cancel().catch(() => {});
+    }
     reader.releaseLock();
   }
   return JSON.parse(Buffer.concat(chunks).toString("utf8"));
+}
+
+// Node says only "fetch failed" and puts the reason in err.cause.
+function describeFetchError(err: unknown): string {
+  const { message, cause } = err as Error & { cause?: { code?: unknown; message?: unknown } };
+  const reason = cause?.code ?? cause?.message;
+  return typeof reason === "string" && reason.length > 0 ? `${message} (${reason})` : message;
+}
+
+export type FetchJsonResult =
+  | { kind: "ok"; payload: unknown }
+  | { kind: "http"; status: number; statusText: string }
+  | { kind: "timeout" | "redirect" | "network" | "body"; message: string };
+
+/**
+ * GET a JSON document with one deadline for connect, headers and body.
+ *
+ * The deadline is raced here instead of relying on `signal` alone: Node's fetch
+ * links the caller's signal to the response body through a WeakRef, so once the
+ * headers have arrived a garbage collection silently disables the abort.
+ */
+export async function fetchJson(options: {
+  url: string;
+  headers: Record<string, string>;
+  timeoutMs: number;
+  fetchFn?: typeof fetch;
+  maxBytes?: number;
+}): Promise<FetchJsonResult> {
+  const fetchFn = options.fetchFn ?? globalThis.fetch;
+  const controller = new AbortController();
+  let timer: ReturnType<typeof setTimeout> | undefined;
+  let timedOut = false;
+  const deadline = new Promise<never>((_, reject) => {
+    timer = setTimeout(() => {
+      timedOut = true;
+      const err = new Error(`timed out after ${options.timeoutMs / 1000}s`);
+      reject(err);
+      controller.abort(err);
+    }, options.timeoutMs);
+  });
+  let response: Response | null = null;
+  try {
+    response = await Promise.race([
+      fetchFn(options.url, {
+        method: "GET",
+        headers: options.headers,
+        redirect: "error",
+        signal: controller.signal,
+      }),
+      deadline,
+    ]);
+    if (!response.ok) {
+      response.body?.cancel().catch(() => {});
+      return { kind: "http", status: response.status, statusText: response.statusText };
+    }
+    const payload = await readJsonBounded(
+      response,
+      deadline,
+      options.maxBytes ?? 10 * 1024 * 1024,
+    );
+    return { kind: "ok", payload };
+  } catch (err) {
+    if (timedOut) {
+      return { kind: "timeout", message: `timed out after ${options.timeoutMs / 1000}s` };
+    }
+    if (response !== null) {
+      return { kind: "body", message: (err as Error).message };
+    }
+    const message = describeFetchError(err);
+    return { kind: /redirect/i.test(message) ? "redirect" : "network", message };
+  } finally {
+    clearTimeout(timer);
+  }
 }
