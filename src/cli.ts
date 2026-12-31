@@ -83,6 +83,7 @@ import {
   fetchProviderModels,
   isClaudeSubcommand,
   isModelPickerDisabled,
+  resolveClaudeFamilies,
   runModelsCommand,
   speaksMessages,
   speaksResponses,
@@ -100,6 +101,7 @@ import {
 } from "./plan";
 import { type Relay, isRelayDisabled, startRelay } from "./relay";
 import { TOKEN_ENV_VARS, formatMissingTokenError, resolveToken } from "./secrets";
+import { checkForUpdate } from "./update";
 import { formatUsage } from "./usage";
 import { VERSION } from "./version";
 
@@ -230,18 +232,34 @@ function reportNotice(notice: string | null, program: CliProgram): void {
   }
 }
 
+/**
+ * Who judges a model's actions in auto mode: the model the user chose for it, or else Haiku
+ * for Claude, which is as reliable at a fraction of the price, and other models themselves.
+ */
+function chooseCheckModel(
+  models: readonly ProviderModel[] | null,
+  plan: Plan | null,
+): (model: string) => string {
+  const chosen = getEnvValue(process.env, "CLAUDE_CODE_AUTO_MODE_MODEL", process.platform);
+  const included = (models ?? []).filter(
+    ({ id }) => isClaudeModelId(id) && planNeededFor(plan, id) === null,
+  );
+  const haiku = resolveClaudeFamilies(included)?.haiku;
+  return (model) => chosen || (isClaudeModelId(model) && haiku) || model;
+}
+
 /** Start a relay that knows the models on offer; null when it is unavailable. */
 function startModelRelay(
   provider: { baseUrl: string; token: string },
   models: readonly ProviderModel[] | null,
   { traits }: PlanLookup,
-  statusLine: StatusLine | null = null,
+  forClaudeCode: { checkModelFor?: (model: string) => string; statusLine?: StatusLine | null } = {},
 ): Promise<Relay | null> {
   return startRelay({
     ...provider,
     models: models ?? [],
     getTraits: (id) => traits.get(id.toLowerCase()) ?? { efforts: [], seesImages: true },
-    statusLine,
+    ...forClaudeCode,
   });
 }
 
@@ -453,6 +471,13 @@ async function main(): Promise<void> {
       cleanup();
     }
   };
+  const reportUpdate = (): void => {
+    if (isInteractive && process.stderr.isTTY) {
+      const update = checkForUpdate();
+      cleanups.push(update.cancel);
+      reportNotice(update.notice, program);
+    }
+  };
 
   if (parsed.kind === "codex") {
     let codexHeaders;
@@ -528,6 +553,7 @@ async function main(): Promise<void> {
     let catalogPath: string | null = null;
     let relay: Relay | null = null;
     if (codexLaunch.isChat) {
+      reportUpdate();
       const [allModels, lookup, bundled] = await Promise.all([
         fetchProviderModels(lookupOptions),
         lookupPlanOrLast(lookupOptions),
@@ -747,6 +773,7 @@ async function main(): Promise<void> {
   let priceOfModel: (id: string) => ModelPrice | null = () => null;
   let relay: Relay | null = null;
   if (launch.isChat) {
+    reportUpdate();
     const [allModels, lookup] = await Promise.all([
       fetchProviderModels(lookupOptions),
       lookupPlanOrLast(lookupOptions),
@@ -773,7 +800,10 @@ async function main(): Promise<void> {
           })
         : null;
     relay = usesRelay
-      ? await startModelRelay({ baseUrl, token: resolved.token }, allModels, lookup, statusLine)
+      ? await startModelRelay({ baseUrl, token: resolved.token }, allModels, lookup, {
+          checkModelFor: chooseCheckModel(allModels, plan),
+          statusLine,
+        })
       : null;
     if (relay !== null) {
       cleanups.push(relay.close);
@@ -839,6 +869,7 @@ async function main(): Promise<void> {
     effort: parsed.effort,
     maxContextTokens: contextWindow.value,
     autoCompactWindow,
+    checksActions: relay !== null,
     platform: process.platform,
   });
   const setDefault = (name: string, value: string): void => {

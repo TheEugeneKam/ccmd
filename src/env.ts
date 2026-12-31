@@ -818,6 +818,8 @@ export interface BuildChildEnvOptions {
   effort?: EffortLevel | null;
   maxContextTokens?: number | null;
   autoCompactWindow?: number | null;
+  /** Whether the base URL answers auto mode's safety check, as the relay does. */
+  checksActions?: boolean;
   homeDir?: string;
   platform?: NodeJS.Platform;
 }
@@ -855,7 +857,8 @@ export function buildChildEnv(
   }
 
   if (!hasEnvKey(parentEnv, "CLAUDE_CODE_AUTO_MODE_SERVER", platform)) {
-    setEnvCaseAware(childEnv, "CLAUDE_CODE_AUTO_MODE_SERVER", "0", platform);
+    const value = options.checksActions ? "1" : "0";
+    setEnvCaseAware(childEnv, "CLAUDE_CODE_AUTO_MODE_SERVER", value, platform);
   }
 
   const zdr = isZdrEnabled(Boolean(options.zdr), parentEnv, platform);
@@ -1020,7 +1023,7 @@ export function formatDryRun(options: FormatDryRunOptions): string {
       `CLAUDE_CODE_AUTO_MODE_SERVER=${shellQuote(options.inheritedAutoModeServer)}  # (inherited)`,
     );
   } else {
-    lines.push("CLAUDE_CODE_AUTO_MODE_SERVER=0");
+    lines.push(`CLAUDE_CODE_AUTO_MODE_SERVER=${options.relayNote ? "1" : "0"}`);
   }
 
   const effectiveCustomHeaders =

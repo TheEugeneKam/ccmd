@@ -2,6 +2,12 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- Auto mode keeps working after February 16, 2027, when Claude Code stops checking actions itself and expects the server to do it. Command Code does not, so the relay now asks a model whether each action is safe and wanted: Haiku in sessions with a Claude model, otherwise the model you use, or `CLAUDE_CODE_AUTO_MODE_MODEL`. An action without a clear answer does not run. Claude Code no longer warns that the session isn't using server-side checks, and a check sends 5 to 30 kB instead of about 145 kB.
+- `ccmd` and `cxmd` tell you when a new version is out, with the command that updates the way you installed it. They ask npm once a day while a session runs, so launches do not wait for it. Turn it off with `CCMD_NO_UPDATE_CHECK=1` or `NO_UPDATE_NOTIFIER`.
+
 ## [0.2.0] - 2026-12-30
 
 ### Added

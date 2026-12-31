@@ -38,6 +38,17 @@ bun add -g useccmd
 bunx useccmd --dry-run
 ```
 
+### Updating
+
+ccmd asks npm for the latest version once a day. When there is a newer one, your next launch says so and prints the command that updates it:
+
+- **Standalone binary**: run the installer again.
+- **npm**: `npm install -g useccmd@latest`
+- **Bun**: `bun add -g useccmd@latest` (a plain `bun update -g` skips minor versions below 1.0)
+- **pnpm**: `pnpm add -g useccmd@latest` (recent pnpm versions wait a day before they install a new release)
+
+`npx useccmd` and `bunx useccmd` pick up new versions by themselves.
+
 ## Quick Start
 
 ```bash
@@ -89,6 +100,16 @@ Place `ccmd` / `cxmd` flags (`--model`, `--effort`, `--context-window`, `--zdr`,
 - **Busy models.** When Command Code reports a model as temporarily unavailable, Claude Code tries again by itself. Codex would end the turn, so there the relay keeps trying for about two minutes.
 - **`/model` remembers your pick** for the next `ccmd` or `cxmd` session. When the session ends, ccmd puts the model in `~/.claude/settings.json` or `~/.codex/config.toml` back, so plain `claude` and `codex` keep theirs. Press `s` to switch for one session only. `ccmd --model default` forgets the pick.
 
+## Auto Mode
+
+Claude Code starts in auto mode: it runs actions without asking, once a safety check has passed them. From February 16, 2027 it expects the server to do that check. Command Code does not, so the relay does it:
+
+- **What is checked.** Commands, web requests, MCP tools, subagents, and edits outside your project or to files such as Git hooks. Reading and ordinary edits in the project run without a check, as they always did.
+- **Who checks.** A model that gets your messages, what the agent did so far and what it wants to do next. In sessions with a Claude model that is Haiku, otherwise the model you use. Set `CLAUDE_CODE_AUTO_MODE_MODEL` to choose another. A check takes a second or two and 1,000 to 8,000 tokens of your credits.
+- **What it does.** A blocked action does not run, and Claude Code shows the reason. Neither does one the model gives no clear answer about. Your [`autoMode` rules](https://code.claude.com/docs/en/auto-mode-config) apply.
+
+This is ccmd's own check, not Anthropic's, and it can be wrong in both directions. For sensitive work, switch to Manual mode with Shift+Tab. If Command Code starts to pass on the verdicts of Anthropic's servers, ccmd uses those for Claude models.
+
 ## How Isolation Works
 
 - **Claude Code (`ccmd`)**: Points `ANTHROPIC_BASE_URL` at the relay, which listens on `127.0.0.1` for as long as the session runs and accepts only a one-time token, so the commands Claude Code runs never see your Command Code key. Isolates `CLAUDE_SECURESTORAGE_CONFIG_DIR` from your active Claude login, clears competing Anthropic/cloud/OAuth env vars, and turns off background sessions, which outlive ccmd and could continue on your Claude login.
@@ -111,7 +132,10 @@ Place `ccmd` / `cxmd` flags (`--model`, `--effort`, `--context-window`, `--zdr`,
 | `CMD_ZDR` | _(unset)_ | Set to `1` to send `x-cmd-zdr: 1` |
 | `CCMD_NO_MODEL_PICKER` | _(unset)_ | Set to `1` to leave `/model` as Claude Code or Codex ships it |
 | `CCMD_NO_STATUS_LINE` | _(unset)_ | Set to `1` to leave Claude Code's status line alone |
-| `CCMD_NO_RELAY` | _(unset)_ | Set to `1` to connect Claude Code and Codex to Command Code directly. Claude Code can then only use models with a `/messages` endpoint, and sends every MCP tool definition with each session; Codex can only use models with a `/responses` endpoint |
+| `CCMD_NO_UPDATE_CHECK` | _(unset)_ | Set to `1` to stop the daily check for a new version. `NO_UPDATE_NOTIFIER` works too |
+| `CLAUDE_CODE_AUTO_MODE_MODEL` | _(unset)_ | Model that checks actions in [auto mode](#auto-mode) |
+| `CLAUDE_CODE_AUTO_MODE_SERVER` | `1` | Set to `0` for Claude Code's built-in auto mode check, which ends on February 16, 2027 and uses far more tokens |
+| `CCMD_NO_RELAY` | _(unset)_ | Set to `1` to connect Claude Code and Codex to Command Code directly. Claude Code can then only use models with a `/messages` endpoint, sends every MCP tool definition with each session, and has no auto mode check after February 16, 2027; Codex can only use models with a `/responses` endpoint |
 | `CCMD_ALLOW_INSECURE_HTTP` | _(unset)_ | Set to `1` to allow non-localhost `http://` base URLs |
 | `CCMD_ALLOW_DOTENV` | _(unset)_ | Set to `1` in shell to allow Bun script mode in directories with `.env*` files |
 

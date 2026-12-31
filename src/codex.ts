@@ -1511,6 +1511,9 @@ Environment & Isolation:
                            features (apps, remote_plugin, plugin_sharing,
                            recommended_plugins, tool_suggest, in_app_updates,
                            daemon_updates, daemon_auto_start).
+  Updates                  Asks npm for the latest ccmd version once a day, and
+                           says at your next launch if there is a newer one. Off
+                           with CCMD_NO_UPDATE_CHECK=1 or NO_UPDATE_NOTIFIER.
 
 ${examples}
 `;

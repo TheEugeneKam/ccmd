@@ -4,6 +4,19 @@ import type { AddressInfo } from "node:net";
 import { Readable } from "node:stream";
 import { pipeline } from "node:stream/promises";
 import { setTimeout as sleep } from "node:timers/promises";
+import {
+  type ActionCheck,
+  type NoVerdictReason,
+  type ToolCall,
+  createCheckedStream,
+  hasVerdicts,
+  needsVerdict,
+  readActionCheck,
+  readToolCalls,
+  readVerdicts,
+  toNoVerdict,
+  toVerdictRequest,
+} from "./action-check";
 import { buildCodexBaseUrl } from "./codex";
 import type { StatusLine } from "./credits";
 import { getEnvValue, isClaudeModelId } from "./env";
@@ -18,13 +31,16 @@ import {
 } from "./responses";
 import {
   type Block,
+  type Json,
   type MessagesRequest,
   type ModelTraits,
   UnsupportedRequestError,
   adaptRequest,
+  asRecord,
   createStreamTranslator,
   dropBlocks,
   dropTranslatedThinking,
+  joinText,
   toBlocks,
   toChatRequest,
   toMessagesResponse,
@@ -80,6 +96,9 @@ const DROPPED_HEADERS = new Set([
 // About two minutes, which is how long Claude Code keeps trying by itself.
 const BUSY_RETRY_DELAYS_MS = [500, 1_000, 2_000, 4_000, ...Array<number>(14).fill(8_000)];
 
+/** How long auto mode's check may take, waiting for a busy model included. */
+const CHECK_TIMEOUT_MS = 60_000;
+
 const CLOSED_CONNECTION_CODES = new Set(["UND_ERR_SOCKET", "ECONNRESET", "EPIPE"]);
 
 /** Node puts the reason for a failed fetch in `cause`; Bun puts it on the error. */
@@ -132,8 +151,11 @@ function sendError(res: ServerResponse, status: number, message: string): void {
   sendJson(res, status, { type: "error", error: { type: errorType(status), message } });
 }
 
-function startStream(res: ServerResponse): (event: Record<string, unknown>) => void {
-  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+function startStream(
+  res: ServerResponse,
+  headers: Record<string, string> = {},
+): (event: Record<string, unknown>) => void {
+  res.writeHead(200, { ...headers, "content-type": "text/event-stream", "cache-control": "no-cache" });
   return (event) => {
     res.write(`event: ${String(event.type)}\ndata: ${JSON.stringify(event)}\n\n`);
   };
@@ -198,12 +220,24 @@ async function isEndpointRefusal(response: Response): Promise<boolean> {
   );
 }
 
+function keepHeaders(upstream: Response): Record<string, string> {
+  const headers: Record<string, string> = {};
+  upstream.headers.forEach((value, name) => {
+    if (!DROPPED_HEADERS.has(name)) {
+      headers[name] = value;
+    }
+  });
+  return headers;
+}
+
 /** Start the relay, or return null when this machine will not let ccmd listen. */
 export async function startRelay(options: {
   baseUrl: string;
   token: string;
   models: readonly ProviderModel[];
   getTraits: (model: string) => ModelTraits;
+  /** The model that judges a model's actions in auto mode; by default that model itself. */
+  checkModelFor?: (model: string) => string;
   statusLine?: StatusLine | null;
   fetchFn?: typeof fetch;
 }): Promise<Relay | null> {
@@ -238,6 +272,7 @@ export async function startRelay(options: {
     body: string | Buffer<ArrayBuffer>,
     signal: AbortSignal,
     extraHeaders: Record<string, string> = {},
+    waitsForBusyModel = isFromCodex(req),
   ): Promise<Response> => {
     const headers = new Headers(extraHeaders);
     for (const [name, value] of Object.entries(req.headers)) {
@@ -264,7 +299,7 @@ export async function startRelay(options: {
       });
     let response = await send();
     // Codex ends the turn at the first 429, so wait here for a model that is only busy.
-    for (const delay of isFromCodex(req) ? BUSY_RETRY_DELAYS_MS : []) {
+    for (const delay of waitsForBusyModel ? BUSY_RETRY_DELAYS_MS : []) {
       if (!(await isBusy(response))) {
         break;
       }
@@ -275,13 +310,7 @@ export async function startRelay(options: {
   };
 
   const passThrough = async (upstream: Response, res: ServerResponse): Promise<void> => {
-    const headers: Record<string, string> = {};
-    upstream.headers.forEach((value, name) => {
-      if (!DROPPED_HEADERS.has(name)) {
-        headers[name] = value;
-      }
-    });
-    res.writeHead(upstream.status, headers);
+    res.writeHead(upstream.status, keepHeaders(upstream));
     if (upstream.body === null) {
       res.end();
       return;
@@ -289,10 +318,99 @@ export async function startRelay(options: {
     await pipeline(Readable.fromWeb(upstream.body as never), res);
   };
 
+  /** Send a short request of the relay's own, and return the text of the reply. */
+  const ask = async (
+    req: IncomingMessage,
+    request: MessagesRequest,
+    signal: AbortSignal,
+  ): Promise<string> => {
+    const { model } = request;
+    const traits = options.getTraits(model);
+    const usesChat = speaks(model, "/chat/completions");
+    const body = usesChat
+      ? toChatRequest(request, traits)
+      : { ...toNativeRequest(request, traits), max_tokens: request.max_tokens };
+    const upstream = await forward(
+      req,
+      usesChat ? "/chat/completions" : "/messages",
+      JSON.stringify(body),
+      signal,
+      {},
+      true,
+    );
+    if (!upstream.ok) {
+      throw new Error(await readErrorMessage(upstream));
+    }
+    const reply = await upstream.json();
+    const { content } = usesChat ? toMessagesResponse(model, reply) : asRecord(reply);
+    return joinText(content as Block[]);
+  };
+
+  /** Judge the tool calls of a reply, in place of the server that Claude Code asked. */
+  const checkCalls = async (
+    req: IncomingMessage,
+    check: ActionCheck,
+    model: string,
+    calls: readonly ToolCall[],
+    signal: AbortSignal,
+  ): Promise<Json[]> => {
+    const pending = calls.filter((call) => needsVerdict(call, check));
+    const complete = pending.filter((call) => call.input !== null);
+    const withoutVerdict = (reason: NoVerdictReason): Record<string, Json> =>
+      Object.fromEntries(complete.map(({ id }) => [id, toNoVerdict(reason)]));
+    const judge = async (): Promise<Record<string, Json>> => {
+      const request = toVerdictRequest(options.checkModelFor?.(model) ?? model, check, complete);
+      if (request === null) {
+        return withoutVerdict("input_too_long");
+      }
+      const timeout = AbortSignal.timeout(CHECK_TIMEOUT_MS);
+      try {
+        return readVerdicts(await ask(req, request, AbortSignal.any([signal, timeout])), complete);
+      } catch {
+        return withoutVerdict(timeout.aborted ? "timeout" : "error");
+      }
+    };
+    const tool_uses = {
+      ...Object.fromEntries(pending.map(({ id }) => [id, toNoVerdict("truncated")])),
+      ...(complete.length > 0 ? await judge() : {}),
+    };
+    return [{ type: check.type, status: { type: "available", tool_uses } }];
+  };
+
+  /** Pass a Messages reply on, with verdicts on its tool calls. */
+  const relayChecked = async (
+    upstream: Response,
+    res: ServerResponse,
+    check: (calls: ToolCall[]) => Promise<Json[]>,
+  ): Promise<void> => {
+    if (!upstream.headers.get("content-type")?.includes("text/event-stream")) {
+      const reply = asRecord(await upstream.json());
+      if (!hasVerdicts(reply.safeguard_results)) {
+        reply.safeguard_results = await check(readToolCalls(reply.content));
+      }
+      res.writeHead(upstream.status, keepHeaders(upstream));
+      res.end(JSON.stringify(reply));
+      return;
+    }
+    const send = startStream(res, keepHeaders(upstream));
+    const stream = createCheckedStream(send, check);
+    const ping = setInterval(() => send({ type: "ping" }), PING_INTERVAL_MS);
+    try {
+      for await (const event of readEvents(upstream)) {
+        stream.push(event);
+      }
+      await stream.end();
+      res.end();
+    } finally {
+      clearInterval(ping);
+    }
+  };
+
   const relayChat = async (
     upstream: Response,
     request: MessagesRequest,
     res: ServerResponse,
+    check: ((calls: ToolCall[]) => Promise<Json[]>) | null,
   ): Promise<void> => {
     if (!upstream.ok) {
       const retryAfter = upstream.headers.get("retry-after");
@@ -303,14 +421,18 @@ export async function startRelay(options: {
       return;
     }
     if (request.stream !== true) {
-      sendJson(res, 200, toMessagesResponse(request.model, await upstream.json()));
+      const reply = toMessagesResponse(request.model, await upstream.json());
+      const safeguard_results = await check?.(readToolCalls(reply.content));
+      sendJson(res, 200, { ...reply, ...(safeguard_results ? { safeguard_results } : {}) });
       return;
     }
     const send = startStream(res);
+    const stream = check && createCheckedStream(send, check);
     // Tool calls are held back until they are complete; show that the reply is alive.
     const ping = setInterval(() => send({ type: "ping" }), PING_INTERVAL_MS);
     try {
-      await translateChat(request.model, upstream, send);
+      await translateChat(request.model, upstream, stream?.push ?? send);
+      await stream?.end();
     } catch (err) {
       send({ type: "error", error: { type: "api_error", message: (err as Error).message } });
     } finally {
@@ -447,8 +569,14 @@ export async function startRelay(options: {
       return;
     }
 
-    const request = adaptRequest(parseRequest<MessagesRequest>(raw, "messages"));
+    const source = parseRequest<MessagesRequest>(raw, "messages");
+    const isSubagent = req.headers["x-claude-code-agent-id"] !== undefined;
+    const actionCheck = readActionCheck(source, isSubagent);
+    const { safeguards, ...request } = adaptRequest(source);
     const model = String(request.model);
+    const check =
+      actionCheck &&
+      ((calls: ToolCall[]) => checkCalls(req, actionCheck, model, calls, aborter.signal));
     usedModels.add(model);
     res.once("close", () => statusLine?.noteUse());
     if (speaks(model, "/chat/completions") && !speaks(model, "/messages")) {
@@ -459,11 +587,16 @@ export async function startRelay(options: {
         JSON.stringify(chat),
         aborter.signal,
       );
-      await relayChat(upstream, request, res);
+      await relayChat(upstream, request, res, check);
       return;
     }
-    const body = JSON.stringify(dropTranslatedThinking(request));
-    await passThrough(await forward(req, path, body, aborter.signal), res);
+    // Only Claude's own servers could answer it, should Command Code start to pass it on.
+    const asked = safeguards !== undefined && isClaudeModelId(model) ? { safeguards } : {};
+    const body = JSON.stringify({ ...dropTranslatedThinking(request), ...asked });
+    const upstream = await forward(req, path, body, aborter.signal);
+    await (check !== null && upstream.ok
+      ? relayChecked(upstream, res, check)
+      : passThrough(upstream, res));
   };
 
   const server = createServer((req, res) => {

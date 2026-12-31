@@ -56,7 +56,7 @@ export function toBlocks(content: string | Block[] | undefined): Block[] {
   return Array.isArray(content) ? content : [];
 }
 
-function joinText(content: string | Block[] | undefined, separator = "\n\n"): string {
+export function joinText(content: string | Block[] | undefined, separator = "\n\n"): string {
   return toBlocks(content)
     .map((block) => (block.type === "text" ? String(block.text ?? "") : ""))
     .filter((text) => text.length > 0)
