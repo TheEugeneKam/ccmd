@@ -6852,7 +6852,7 @@ async function startRelay(options) {
   };
 }
 // package.json
-var version = "0.2.0";
+var version = "0.2.1";
 
 // src/version.ts
 var VERSION = version;
