@@ -2,7 +2,7 @@
 
 All notable changes to this project will be documented in this file.
 
-## [Unreleased]
+## [0.2.0] - 2026-12-30
 
 ### Added
 - Claude Code and Codex can use every Command Code model, not only the 18 and 83 that speak their own format. A relay in the `ccmd` process, on `127.0.0.1`, translates for the rest. `/model` lists them all. Turn the relay off with `CCMD_NO_RELAY=1`.

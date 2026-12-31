@@ -7209,7 +7209,7 @@ Quick Start:
 `;
 }
 // package.json
-var version = "0.1.2";
+var version = "0.2.0";
 
 // src/version.ts
 var VERSION = version;
