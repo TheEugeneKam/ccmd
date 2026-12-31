@@ -2,6 +2,32 @@
 
 All notable changes to this project will be documented in this file.
 
+## [Unreleased]
+
+### Added
+- Claude Code and Codex can use every Command Code model, not only the 18 and 83 that speak their own format. A relay in the `ccmd` process, on `127.0.0.1`, translates for the rest. `/model` lists them all. Turn the relay off with `CCMD_NO_RELAY=1`.
+- Models that Command Code lists for Codex but refuses there, such as GLM-5.3 FlashX, are translated too.
+- Codex waits for a busy model for about two minutes instead of ending the turn.
+- `ccmd usage` and `cxmd usage` show your plan's limits, the credits left and your spending over the last 24 hours. Claude Code's status line shows the limits and credits too (macOS and Linux), unless you have your own. Turn it off with `CCMD_NO_STATUS_LINE=1`.
+- `ccmd models`, `cxmd models` and both `/model` menus show each model's list price.
+- ccmd looks up your plan. Launches start on the best model it includes, aliases such as `opus` run the closest included one, and `/model` and `ccmd models` mark the models that need a bigger plan.
+- `/model` remembers your pick for the next `ccmd` or `cxmd` session.
+- `doctor` checks that Command Code accepts your token, and shows what your plan includes.
+
+### Security
+- Claude Code and Codex no longer receive your Command Code key, only a one-time token that the relay accepts.
+
+### Fixed
+- On plans without Opus or GPT-6.3 Astra, plain `ccmd` and `cxmd` failed on the first message with `403 MODEL_NOT_IN_PLAN`.
+- Claude Code sessions no longer start with three rejected requests followed by one that carries every MCP tool definition. Command Code does not accept the messages Claude Code's tool search relies on; the relay adapts them. With large MCP servers this cut the first request from about 940 kB to 75 kB.
+- Picking a model in `/model` no longer changes the model that plain `claude` and `codex` start on.
+- Non-Claude models with a 1M window are no longer treated as having 200k.
+- `cxmd exec` passes model metadata to Codex, which otherwise warned that it was missing and used fallback values.
+- Codex no longer warns that `-c model` is deprecated.
+
+### Changed
+- Background sessions (`←`, `/background`) are off in `ccmd` sessions: they outlive ccmd and could continue on your Claude login.
+
 ## [0.1.2] - 2026-12-25
 
 ### Security

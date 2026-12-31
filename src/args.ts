@@ -53,6 +53,7 @@ export type ParseResult =
   | { kind: "version" }
   | { kind: "auth"; subcommand: AuthSubcommand; openBrowser?: boolean }
   | { kind: "models"; target: ModelsTarget; json: boolean; help: boolean }
+  | { kind: "usage"; json: boolean; help: boolean }
   | { kind: "doctor"; target: DoctorTarget; offline: boolean; json: boolean; help: boolean }
   | { kind: "completions"; shell: CompletionShell | null; help: boolean }
   | { kind: "error"; message: string; exitCode: number }
@@ -524,6 +525,23 @@ export function parseArgs(
     return { kind: "models", target: target ?? defaultTarget, json, help };
   }
 
+  if (first === "usage") {
+    const flags = argv.slice(1);
+    const unknown = flags.find((arg) => !["--json", "-h", "--help"].includes(arg));
+    if (unknown !== undefined) {
+      return {
+        kind: "error",
+        message: `unknown option for usage: ${unknown} (see '${prog} usage --help')`,
+        exitCode: 2,
+      };
+    }
+    return {
+      kind: "usage",
+      json: flags.includes("--json"),
+      help: flags.includes("-h") || flags.includes("--help"),
+    };
+  }
+
   if (first === "doctor") {
     let target: DoctorTarget | null = null;
     let offline = false;
@@ -633,6 +651,7 @@ export function getAmbiguousCxmdArgWarning(
   if (
     first === "auth" ||
     first === "models" ||
+    first === "usage" ||
     first === "doctor" ||
     first === "completions"
   ) {

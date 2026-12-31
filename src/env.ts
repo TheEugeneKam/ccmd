@@ -126,6 +126,17 @@ export function getEnvValue(
   return found !== undefined ? env[found] : undefined;
 }
 
+export function resolveHomeDir(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  return (
+    getEnvValue(env, "HOME", platform) ||
+    (platform === "win32" ? getEnvValue(env, "USERPROFILE", platform) : undefined) ||
+    os.homedir()
+  );
+}
+
 export function redactUrlCredentials(rawUrl: string): string {
   try {
     const { protocol, username, password, hostname } = new URL(rawUrl);
@@ -749,27 +760,20 @@ export function buildWindowsCmdSpawn(
   return { command, args: ["/d", "/s", "/c", `"${inner}"`] };
 }
 
-export function resolveClaudeSecureStorageDir(
+/** Where ccmd keeps its own files, or null when no home directory is known. */
+export function resolveStateDir(
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
   homeDir?: string,
 ): string | null {
-  const existing = getEnvValue(env, "CLAUDE_SECURESTORAGE_CONFIG_DIR", platform);
-  if (existing !== undefined && existing.trim().length > 0) {
-    return null;
-  }
-  const home =
-    homeDir ||
-    getEnvValue(env, "HOME", platform) ||
-    (platform === "win32" ? getEnvValue(env, "USERPROFILE", platform) : undefined) ||
-    os.homedir();
+  const home = homeDir || resolveHomeDir(env, platform);
   if (platform === "win32") {
     const localAppData = getEnvValue(env, "LOCALAPPDATA", platform);
     if (localAppData && isStrictWindowsDrivePath(localAppData)) {
-      return path.win32.join(localAppData, "ccmd", "claude-secure-storage");
+      return path.win32.join(localAppData, "ccmd");
     }
     if (home && isStrictWindowsDrivePath(home)) {
-      return path.win32.join(home, "AppData", "Local", "ccmd", "claude-secure-storage");
+      return path.win32.join(home, "AppData", "Local", "ccmd");
     }
     return null;
   }
@@ -779,12 +783,26 @@ export function resolveClaudeSecureStorageDir(
     path.posix.isAbsolute(xdgStateHome) &&
     !/[\x00-\x1f\x7f]/.test(xdgStateHome)
   ) {
-    return path.posix.join(xdgStateHome, "ccmd", "claude-secure-storage");
+    return path.posix.join(xdgStateHome, "ccmd");
   }
   if (home && path.posix.isAbsolute(home)) {
-    return path.posix.join(home, ".local", "state", "ccmd", "claude-secure-storage");
+    return path.posix.join(home, ".local", "state", "ccmd");
   }
   return null;
+}
+
+export function resolveClaudeSecureStorageDir(
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+  homeDir?: string,
+): string | null {
+  const existing = getEnvValue(env, "CLAUDE_SECURESTORAGE_CONFIG_DIR", platform);
+  if (existing !== undefined && existing.trim().length > 0) {
+    return null;
+  }
+  const stateDir = resolveStateDir(env, platform, homeDir);
+  const join = platform === "win32" ? path.win32.join : path.posix.join;
+  return stateDir && join(stateDir, "claude-secure-storage");
 }
 
 export interface BuildChildEnvOptions {
@@ -956,8 +974,9 @@ export interface FormatDryRunOptions {
   inheritedSecureStorageDir?: string;
   inheritedTiers?: Partial<Record<keyof ModelTierOverrides, string>>;
   customHeaders?: string | null;
-  modelPickerNote?: boolean;
-  pickerContextTokens?: number | null;
+  /** Whether the launch asks Command Code for its models and the user's plan. */
+  lookupNote?: boolean;
+  relayNote?: boolean;
   claudeArgs: readonly string[];
 }
 
@@ -981,9 +1000,14 @@ export function formatDryRun(options: FormatDryRunOptions): string {
       `CLAUDE_SECURESTORAGE_CONFIG_DIR=${shellQuote(options.inheritedSecureStorageDir)}  # (inherited)`,
     );
   }
-  if (options.modelPickerNote) {
+  if (options.relayNote) {
     lines.push(
-      "# interactive /model picker: fetches /v1/models on TTY launch (disable with CCMD_NO_MODEL_PICKER=1)",
+      "# relay: Claude Code gets a 127.0.0.1 address and a one-time token in place of the two above (disable with CCMD_NO_RELAY=1)",
+    );
+  }
+  if (options.lookupNote) {
+    lines.push(
+      "# on launch: fetches the model list and your plan, fills /model and the status line, and sets ANTHROPIC_DEFAULT_*_MODEL when the plan lacks a family",
     );
   }
 
@@ -1019,10 +1043,6 @@ export function formatDryRun(options: FormatDryRunOptions): string {
   ) {
     lines.push(
       `CLAUDE_CODE_MAX_CONTEXT_TOKENS=${shellQuote(options.inheritedMaxContextTokens)}  # (inherited)`,
-    );
-  } else if (options.modelPickerNote && options.pickerContextTokens) {
-    lines.push(
-      `CLAUDE_CODE_MAX_CONTEXT_TOKENS=${options.pickerContextTokens}  # (interactive launch with xhigh; set --context-window to change)`,
     );
   }
 
@@ -1210,6 +1230,31 @@ export function resolveClaudeExecutable(
   return null;
 }
 
+/** Write a private temporary file; null when the disk does not allow it. */
+export function writeTempFile(
+  prefix: string,
+  name: string,
+  content: string,
+): { filePath: string; cleanup: () => void } | null {
+  let dir: string | null = null;
+  const cleanup = (): void => {
+    if (dir !== null) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {}
+    }
+  };
+  try {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    const filePath = path.join(dir, name);
+    fs.writeFileSync(filePath, content, { encoding: "utf8", mode: 0o600, flag: "wx" });
+    return { filePath, cleanup };
+  } catch {
+    cleanup();
+    return null;
+  }
+}
+
 async function readJsonBounded(
   response: Response,
   deadline: Promise<never>,
@@ -1271,19 +1316,25 @@ export async function fetchJson(options: {
   timeoutMs: number;
   fetchFn?: typeof fetch;
   maxBytes?: number;
+  signal?: AbortSignal;
 }): Promise<FetchJsonResult> {
   const fetchFn = options.fetchFn ?? globalThis.fetch;
   const controller = new AbortController();
   let timer: ReturnType<typeof setTimeout> | undefined;
   let timedOut = false;
+  let onAbort = (): void => {};
   const deadline = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => {
-      timedOut = true;
-      const err = new Error(`timed out after ${options.timeoutMs / 1000}s`);
+    const stop = (err: Error): void => {
       reject(err);
       controller.abort(err);
+    };
+    timer = setTimeout(() => {
+      timedOut = true;
+      stop(new Error(`timed out after ${options.timeoutMs / 1000}s`));
     }, options.timeoutMs);
+    onAbort = () => stop(new Error("canceled"));
   });
+  options.signal?.addEventListener("abort", onAbort);
   let response: Response | null = null;
   try {
     response = await Promise.race([
@@ -1316,5 +1367,6 @@ export async function fetchJson(options: {
     return { kind: /redirect/i.test(message) ? "redirect" : "network", message };
   } finally {
     clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onAbort);
   }
 }

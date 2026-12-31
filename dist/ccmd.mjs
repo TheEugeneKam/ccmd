@@ -1,17 +1,17 @@
 #!/usr/bin/env node
 // src/cli.ts
 import { spawn as spawn2 } from "node:child_process";
-import os6 from "node:os";
-import process7 from "node:process";
+import os5 from "node:os";
+import process8 from "node:process";
 
 // src/args.ts
 import process3 from "node:process";
 
 // src/codex.ts
 import { spawn, spawnSync as spawnSync2 } from "node:child_process";
-import fs4 from "node:fs";
-import os4 from "node:os";
-import path4 from "node:path";
+import fs3 from "node:fs";
+import os3 from "node:os";
+import path3 from "node:path";
 
 // src/env.ts
 import fs from "node:fs";
@@ -114,6 +114,9 @@ function hasEnvKey(env, key, platform = process.platform) {
 function getEnvValue(env, key, platform = process.platform) {
   const found = findEnvKey(env, key, platform);
   return found !== undefined ? env[found] : undefined;
+}
+function resolveHomeDir(env = process.env, platform = process.platform) {
+  return getEnvValue(env, "HOME", platform) || (platform === "win32" ? getEnvValue(env, "USERPROFILE", platform) : undefined) || os.homedir();
 }
 function redactUrlCredentials(rawUrl) {
   try {
@@ -561,30 +564,35 @@ function buildWindowsCmdSpawn(executablePath, args, env = process.env) {
   const command = resolveWindowsCmdExe(env);
   return { command, args: ["/d", "/s", "/c", `"${inner}"`] };
 }
-function resolveClaudeSecureStorageDir(env = process.env, platform = process.platform, homeDir) {
-  const existing = getEnvValue(env, "CLAUDE_SECURESTORAGE_CONFIG_DIR", platform);
-  if (existing !== undefined && existing.trim().length > 0) {
-    return null;
-  }
-  const home = homeDir || getEnvValue(env, "HOME", platform) || (platform === "win32" ? getEnvValue(env, "USERPROFILE", platform) : undefined) || os.homedir();
+function resolveStateDir(env = process.env, platform = process.platform, homeDir) {
+  const home = homeDir || resolveHomeDir(env, platform);
   if (platform === "win32") {
     const localAppData = getEnvValue(env, "LOCALAPPDATA", platform);
     if (localAppData && isStrictWindowsDrivePath(localAppData)) {
-      return path.win32.join(localAppData, "ccmd", "claude-secure-storage");
+      return path.win32.join(localAppData, "ccmd");
     }
     if (home && isStrictWindowsDrivePath(home)) {
-      return path.win32.join(home, "AppData", "Local", "ccmd", "claude-secure-storage");
+      return path.win32.join(home, "AppData", "Local", "ccmd");
     }
     return null;
   }
   const xdgStateHome = getEnvValue(env, "XDG_STATE_HOME", platform);
   if (xdgStateHome && path.posix.isAbsolute(xdgStateHome) && !/[\x00-\x1f\x7f]/.test(xdgStateHome)) {
-    return path.posix.join(xdgStateHome, "ccmd", "claude-secure-storage");
+    return path.posix.join(xdgStateHome, "ccmd");
   }
   if (home && path.posix.isAbsolute(home)) {
-    return path.posix.join(home, ".local", "state", "ccmd", "claude-secure-storage");
+    return path.posix.join(home, ".local", "state", "ccmd");
   }
   return null;
+}
+function resolveClaudeSecureStorageDir(env = process.env, platform = process.platform, homeDir) {
+  const existing = getEnvValue(env, "CLAUDE_SECURESTORAGE_CONFIG_DIR", platform);
+  if (existing !== undefined && existing.trim().length > 0) {
+    return null;
+  }
+  const stateDir = resolveStateDir(env, platform, homeDir);
+  const join = platform === "win32" ? path.win32.join : path.posix.join;
+  return stateDir && join(stateDir, "claude-secure-storage");
 }
 function buildChildEnv(parentEnv, options) {
   const platform = options.platform ?? process.platform;
@@ -678,8 +686,11 @@ function formatDryRun(options) {
   } else if (options.inheritedSecureStorageDir !== undefined && options.inheritedSecureStorageDir.trim().length > 0) {
     lines.push(`CLAUDE_SECURESTORAGE_CONFIG_DIR=${shellQuote(options.inheritedSecureStorageDir)}  # (inherited)`);
   }
-  if (options.modelPickerNote) {
-    lines.push("# interactive /model picker: fetches /v1/models on TTY launch (disable with CCMD_NO_MODEL_PICKER=1)");
+  if (options.relayNote) {
+    lines.push("# relay: Claude Code gets a 127.0.0.1 address and a one-time token in place of the two above (disable with CCMD_NO_RELAY=1)");
+  }
+  if (options.lookupNote) {
+    lines.push("# on launch: fetches the model list and your plan, fills /model and the status line, and sets ANTHROPIC_DEFAULT_*_MODEL when the plan lacks a family");
   }
   for (const [key, value] of Object.entries(HOST_ISOLATION_ENV)) {
     lines.push(`${key}=${shellQuote(value)}`);
@@ -697,8 +708,6 @@ function formatDryRun(options) {
     lines.push(`CLAUDE_CODE_MAX_CONTEXT_TOKENS=${options.maxContextTokens}`);
   } else if (options.inheritedMaxContextTokens !== undefined && options.inheritedMaxContextTokens.length > 0) {
     lines.push(`CLAUDE_CODE_MAX_CONTEXT_TOKENS=${shellQuote(options.inheritedMaxContextTokens)}  # (inherited)`);
-  } else if (options.modelPickerNote && options.pickerContextTokens) {
-    lines.push(`CLAUDE_CODE_MAX_CONTEXT_TOKENS=${options.pickerContextTokens}  # (interactive launch with xhigh; set --context-window to change)`);
   }
   if (options.autoCompactWindow !== undefined && options.autoCompactWindow !== null) {
     lines.push(`CLAUDE_CODE_AUTO_COMPACT_WINDOW=${options.autoCompactWindow}`);
@@ -822,6 +831,25 @@ function resolveClaudeExecutable(env = process.env, platform = process.platform,
   }
   return null;
 }
+function writeTempFile(prefix, name, content) {
+  let dir = null;
+  const cleanup = () => {
+    if (dir !== null) {
+      try {
+        fs.rmSync(dir, { recursive: true, force: true });
+      } catch {}
+    }
+  };
+  try {
+    dir = fs.mkdtempSync(path.join(os.tmpdir(), prefix));
+    const filePath = path.join(dir, name);
+    fs.writeFileSync(filePath, content, { encoding: "utf8", mode: 384, flag: "wx" });
+    return { filePath, cleanup };
+  } catch {
+    cleanup();
+    return null;
+  }
+}
 async function readJsonBounded(response, deadline, maxBytes) {
   if (!response.body) {
     return JSON.parse(await Promise.race([response.text(), deadline]));
@@ -861,14 +889,19 @@ async function fetchJson(options) {
   const controller = new AbortController;
   let timer;
   let timedOut = false;
+  let onAbort = () => {};
   const deadline = new Promise((_, reject) => {
-    timer = setTimeout(() => {
-      timedOut = true;
-      const err = new Error(`timed out after ${options.timeoutMs / 1000}s`);
+    const stop = (err) => {
       reject(err);
       controller.abort(err);
+    };
+    timer = setTimeout(() => {
+      timedOut = true;
+      stop(new Error(`timed out after ${options.timeoutMs / 1000}s`));
     }, options.timeoutMs);
+    onAbort = () => stop(new Error("canceled"));
   });
+  options.signal?.addEventListener("abort", onAbort);
   let response = null;
   try {
     response = await Promise.race([
@@ -897,17 +930,16 @@ async function fetchJson(options) {
     return { kind: /redirect/i.test(message) ? "redirect" : "network", message };
   } finally {
     clearTimeout(timer);
+    options.signal?.removeEventListener("abort", onAbort);
   }
 }
 
 // src/models.ts
-import fs2 from "node:fs";
-import os2 from "node:os";
-import path2 from "node:path";
 import process2 from "node:process";
-var CLAUDE_MODEL_PICKER_TIMEOUT_MS = 2500;
-var CLAUDE_MODEL_PICKER_MAX_OPTIONS = 40;
-var CLAUDE_NON_CLAUDE_BEHAVES_AS = "claude-sonnet-4-6";
+var LAUNCH_LOOKUP_TIMEOUT_MS = 5000;
+var CLAUDE_MODEL_PICKER_MAX_OPTIONS = 200;
+var CLAUDE_BEHAVES_AS_1M = "claude-opus-4-8";
+var CLAUDE_BEHAVES_AS_200K = "claude-sonnet-4-6";
 var CLAUDE_NON_INTERACTIVE_SUBCOMMANDS = new Set([
   "accept-program",
   "agents",
@@ -942,17 +974,6 @@ var CLAUDE_NON_INTERACTIVE_SUBCOMMANDS = new Set([
   "update",
   "upgrade"
 ]);
-var CLAUDE_BEHAVES_AS_CONTEXT_TOKENS = 200000;
-function resolvePickerCapabilities(options) {
-  if (options.hasContextWindow) {
-    return { omitBehavesAs: true, contextTokens: null };
-  }
-  const wantsXhigh = options.effort?.trim().toLowerCase() === "xhigh";
-  return {
-    omitBehavesAs: wantsXhigh,
-    contextTokens: wantsXhigh && !options.compactDisabled ? CLAUDE_BEHAVES_AS_CONTEXT_TOKENS : null
-  };
-}
 function isClaudeSubcommand(arg) {
   return arg !== undefined && CLAUDE_NON_INTERACTIVE_SUBCOMMANDS.has(arg);
 }
@@ -1012,12 +1033,13 @@ var CLAUDE_VARIADIC_FLAGS = new Set([
 ]);
 function formatModelsUsage(program = "ccmd") {
   const isCxmd = program === "cxmd";
-  const defaultDesc = isCxmd ? "By default, shows only models compatible with Codex CLI (/responses)." : "By default, shows only models compatible with Claude Code (/messages).";
-  const claudeDesc = isCxmd ? "Show /messages-compatible models for Claude Code." : "Show /messages-compatible models (default).";
-  const codexDesc = isCxmd ? "Show /responses-compatible models for Codex CLI (default)." : "Show /responses-compatible models for Codex CLI.";
+  const defaultDesc = isCxmd ? "By default, shows the models Codex CLI can use." : "By default, shows the models Claude Code can use.";
+  const claudeDesc = isCxmd ? "Show models Claude Code can use." : "Show models Claude Code can use (default).";
+  const codexDesc = isCxmd ? "Show models Codex CLI can use (default)." : "Show models Codex CLI can use.";
   return `Usage: ${program} models [options]
 
-List models available from the configured Command Code provider endpoint.
+List models available from the configured Command Code provider endpoint, with
+their list prices.
 ${defaultDesc}
 
 Options:
@@ -1042,6 +1064,10 @@ function buildModelsUrl(baseUrl) {
     return `${trimmed}/v1/models`;
   }
 }
+var USABLE_ENDPOINTS = {
+  claude: ["/messages", "/chat/completions"],
+  codex: ["/responses", "/chat/completions", "/messages"]
+};
 function filterModels(models, target) {
   const objects = models.filter((m) => typeof m === "object" && m !== null);
   if (target === "all") {
@@ -1051,8 +1077,13 @@ function filterModels(models, target) {
   if (!hasEndpointMetadata) {
     return objects;
   }
-  const requiredEndpoint = target === "codex" ? "/responses" : "/messages";
-  return objects.filter((m) => Array.isArray(m.supported_endpoints) && m.supported_endpoints.includes(requiredEndpoint));
+  return objects.filter((m) => Array.isArray(m.supported_endpoints) && USABLE_ENDPOINTS[target].some((endpoint) => m.supported_endpoints.includes(endpoint)));
+}
+function speaksMessages(model) {
+  return model.supported_endpoints?.includes("/messages") ?? true;
+}
+function speaksResponses(model) {
+  return model.supported_endpoints?.includes("/responses") ?? true;
 }
 function formatContextLength(n) {
   if (n === undefined || !Number.isFinite(n) || n <= 0) {
@@ -1067,34 +1098,87 @@ function formatContextLength(n) {
   }
   return String(n);
 }
-function formatModelsTable(models, target, program = "ccmd") {
+function formatPlanNeeded(needed) {
+  return needed === null ? "included" : `needs ${needed}`;
+}
+function formatRate(dollars) {
+  if (Number.isInteger(dollars)) {
+    return `$${dollars}`;
+  }
+  return `$${dollars.toFixed(dollars < 1 && Math.round(dollars * 1000) % 10 !== 0 ? 3 : 2)}`;
+}
+function formatPrice(price) {
+  return price.input === 0 && price.output === 0 ? "free" : `${price.isTiered ? "from " : ""}${formatRate(price.input)}/${formatRate(price.output)}`;
+}
+function describeModelRow(options) {
+  const { id, context, needed } = options;
+  const price = options.price && formatPrice(options.price);
+  return [
+    needed && `Needs the ${needed} plan`,
+    price && (price === "free" ? price : `${price} per Mtok`),
+    needed === null && price === null ? "Command Code" : null,
+    id,
+    context === "-" ? null : `${context} ctx`
+  ].filter((part) => part !== null).join(" · ").slice(0, 120);
+}
+function formatModelsTable(models, target, program = "ccmd", { planNeeded, priceOf } = { planNeeded: null, priceOf: null }) {
   const filtered = filterModels(models, target);
   if (filtered.length === 0) {
     if (target === "all") {
       return `No models returned by provider.
 `;
     }
-    const endpoint = target === "codex" ? "/responses" : "/messages";
-    return `No ${endpoint}-compatible models found (try \`${program} models --all\`).
+    const cli = target === "codex" ? "Codex CLI" : "Claude Code";
+    return `No models for ${cli} found (try \`${program} models --all\`).
 `;
   }
-  const rows = filtered.map((m) => ({
-    id: stripControlChars(typeof m.id === "string" ? m.id : String(m.id ?? "")),
-    ctx: formatContextLength(m.context_length),
-    name: stripControlChars(typeof m.name === "string" ? m.name : "")
-  }));
-  const idWidth = Math.max("MODEL ID".length, ...rows.map((r) => r.id.length));
-  const ctxWidth = Math.max("CONTEXT".length, ...rows.map((r) => r.ctx.length));
-  const lines = [
-    `${"MODEL ID".padEnd(idWidth)}  ${"CONTEXT".padEnd(ctxWidth)}  NAME`,
-    `${"-".repeat(idWidth)}  ${"-".repeat(ctxWidth)}  ----`
+  const text = (value) => stripControlChars(String(value ?? ""));
+  const columns = [
+    ["MODEL ID", (m) => text(m.id)],
+    ["CONTEXT", (m) => formatContextLength(m.context_length)]
   ];
-  for (const row of rows) {
-    lines.push(`${row.id.padEnd(idWidth)}  ${row.ctx.padEnd(ctxWidth)}  ${row.name}`.trimEnd());
+  if (priceOf !== null) {
+    columns.push([
+      "PRICE",
+      (m) => {
+        const price = priceOf(String(m.id));
+        return price === null ? "-" : formatPrice(price);
+      }
+    ]);
+  }
+  if (planNeeded !== null) {
+    columns.push(["PLAN", (m) => formatPlanNeeded(planNeeded(String(m.id)))]);
+  }
+  columns.push(["NAME", (m) => text(m.name)]);
+  const cells = columns.map(([title, cell]) => {
+    const values = filtered.map(cell);
+    const width = title === "NAME" ? 4 : Math.max(...[title, ...values].map((v) => v.length));
+    return [title, "-".repeat(width), ...values].map((value) => value.padEnd(width));
+  });
+  const lines = cells[0].map((_, row) => cells.map((column) => column[row]).join("  ").trimEnd());
+  if (priceOf !== null) {
+    lines.push("", 'PRICE is the list price of a million input/output tokens; "from" means that long contexts cost more.', `Plans count some models at more than list price: \`${program} usage\` shows what you really spent.`);
   }
   return lines.join(`
 `) + `
 `;
+}
+function readModelList(payload) {
+  const data = typeof payload === "object" && payload !== null ? payload.data : undefined;
+  return Array.isArray(data) ? data : null;
+}
+async function fetchProviderModels(options) {
+  const urlCheck = validateBaseUrl(options.baseUrl, options.env, options.platform);
+  if (!urlCheck.ok) {
+    return null;
+  }
+  const result = await fetchJson({
+    url: buildModelsUrl(urlCheck.url),
+    headers: { Accept: "application/json", Authorization: `Bearer ${options.token}` },
+    timeoutMs: options.timeoutMs ?? LAUNCH_LOOKUP_TIMEOUT_MS,
+    fetchFn: options.fetchFn
+  });
+  return result.kind === "ok" ? readModelList(result.payload) : null;
 }
 async function runModelsCommand(options) {
   const stdout = options.stdout ?? ((t) => process2.stdout.write(t));
@@ -1117,27 +1201,32 @@ async function runModelsCommand(options) {
   if (options.token) {
     headers.Authorization = `Bearer ${options.token}`;
   }
-  const result = await fetchJson({ url, headers, timeoutMs: 15000, fetchFn });
+  const [result, details] = await Promise.all([
+    fetchJson({ url, headers, timeoutMs: 15000, fetchFn }),
+    options.json ? undefined : options.lookUpDetails?.()
+  ]);
   if (result.kind !== "ok") {
     const detail = result.kind === "http" ? `HTTP ${result.status} ${result.statusText}` : result.message;
     stderr(`${program}: ${result.kind === "body" ? "invalid JSON from" : "failed to fetch models from"} ${safeUrl}: ${stripControlChars(detail).trim()}
 `);
     return 1;
   }
-  const payload = result.payload;
-  const data = typeof payload === "object" && payload !== null && Array.isArray(payload.data) ? payload.data : null;
-  if (data === null) {
+  const listed = readModelList(result.payload);
+  if (listed === null) {
     stderr(`${program}: unexpected response shape from ${safeUrl} (expected { data: [...] })
 `);
     return 1;
   }
+  const { target } = options;
+  const speaksNatively = target === "codex" ? speaksResponses : speaksMessages;
+  const data = options.hasRelay === false && target !== "all" ? filterModels(listed, target).filter(speaksNatively) : listed;
   if (options.json) {
-    const filtered = filterModels(data, options.target);
+    const filtered = filterModels(data, target);
     stdout(JSON.stringify({ object: "list", data: filtered }, null, 2) + `
 `);
     return 0;
   }
-  stdout(formatModelsTable(data, options.target, program));
+  stdout(formatModelsTable(data, target, program, details));
   return 0;
 }
 function isModelPickerDisabled(env = process2.env, platform = process2.platform) {
@@ -1148,17 +1237,15 @@ function isModelPickerDisabled(env = process2.env, platform = process2.platform)
   const normalized = raw.trim().toLowerCase();
   return normalized === "1" || normalized === "true" || normalized === "yes";
 }
-function shouldInjectClaudeModelPicker(claudeArgs, options) {
-  const env = options?.env ?? process2.env;
-  const platform = options?.platform ?? process2.platform;
-  if (isModelPickerDisabled(env, platform)) {
-    return false;
-  }
-  const stdinIsTTY = options?.stdinIsTTY ?? Boolean(process2.stdin.isTTY);
-  const stdoutIsTTY = options?.stdoutIsTTY ?? Boolean(process2.stdout.isTTY);
-  if (!stdinIsTTY || !stdoutIsTTY) {
-    return false;
-  }
+function describeClaudeLaunch(claudeArgs) {
+  const launch = {
+    isChat: true,
+    isForeground: true,
+    takesSettings: true,
+    model: null,
+    resumes: null
+  };
+  const other = { ...launch, isChat: false };
   let checkedFirstPositional = false;
   for (let i = 0;i < claudeArgs.length; i++) {
     const arg = claudeArgs[i];
@@ -1168,8 +1255,26 @@ function shouldInjectClaudeModelPicker(claudeArgs, options) {
     if (arg === "--") {
       break;
     }
-    if (arg === "-p" || arg === "--print" || arg === "-h" || arg === "--help" || arg === "-v" || arg === "-V" || arg === "--version" || arg === "--bare" || arg === "--settings" || arg.startsWith("--settings=") || arg === "--desktop" || arg === "--cloud" || arg.startsWith("--cloud=") || arg === "--bg" || arg === "--background" || /^-[cphv]*[phv][cphv]*$/.test(arg)) {
-      return false;
+    if (arg === "--help" || arg === "-V" || arg === "--version" || /^-[cphv]*[hv][cphv]*$/.test(arg)) {
+      return other;
+    }
+    if (arg === "--desktop" || arg === "--cloud" || arg.startsWith("--cloud=") || arg === "--bg" || arg === "--background") {
+      launch.isForeground = false;
+      launch.takesSettings = false;
+    }
+    if (arg === "--bare" || arg === "--settings" || arg.startsWith("--settings=")) {
+      launch.takesSettings = false;
+    }
+    if (arg === "--continue" || /^-p?cp?$/.test(arg)) {
+      launch.resumes = "latest";
+    } else if (arg === "--resume" || arg === "-r") {
+      launch.resumes = claudeArgs[i + 1] ?? null;
+    } else if (arg.startsWith("--resume=")) {
+      launch.resumes = arg.slice("--resume=".length);
+    } else if (arg === "--model") {
+      launch.model = claudeArgs[i + 1] ?? null;
+    } else if (arg.startsWith("--model=")) {
+      launch.model = arg.slice("--model=".length);
     }
     if (CLAUDE_VALUE_FLAGS.has(arg)) {
       i += 1;
@@ -1193,13 +1298,34 @@ function shouldInjectClaudeModelPicker(claudeArgs, options) {
     if (!checkedFirstPositional) {
       checkedFirstPositional = true;
       if (isClaudeSubcommand(arg)) {
-        return false;
+        return other;
       }
     }
   }
-  return true;
+  return launch;
 }
 var CLAUDE_FAMILY_ORDER = ["opus", "fable", "sonnet", "haiku"];
+function claudeAliasFamily(model) {
+  const alias = model.trim().toLowerCase().replace(/\[1m\]$/, "");
+  if (alias === "best" || alias === "opusplan") {
+    return "opus";
+  }
+  return CLAUDE_FAMILY_ORDER.find((family) => family === alias) ?? null;
+}
+function resolveClaudeFamilies(models) {
+  const ordered = orderClaudePickerModels(models);
+  const best = ordered[0]?.id;
+  if (best === undefined) {
+    return null;
+  }
+  const newest = (family) => ordered.find((m) => CLAUDE_FAMILY_ORDER[getClaudeFamilyPriority(m.id)] === family)?.id ?? best;
+  return {
+    opus: newest("opus"),
+    fable: newest("fable"),
+    sonnet: newest("sonnet"),
+    haiku: newest("haiku")
+  };
+}
 function getClaudeFamilyPriority(id) {
   const normalized = id.trim().toLowerCase().replace(/^anthropic\//, "");
   for (let i = 0;i < CLAUDE_FAMILY_ORDER.length; i++) {
@@ -1295,112 +1421,60 @@ function orderClaudePickerModels(models, options) {
       combined.splice(featured.length, 0, { id: selected, name: selected });
     }
   }
-  return combined.slice(0, CLAUDE_MODEL_PICKER_MAX_OPTIONS);
+  return combined;
 }
-function buildClaudeModelPickerData(models, options) {
-  const ordered = orderClaudePickerModels(models, {
-    selectedModel: options?.selectedModel
-  });
-  if (ordered.length === 0) {
+function buildClaudeModelPickerData(models, options = {}) {
+  const planNeeded = options.planNeeded ?? (() => null);
+  const selected = stripControlChars(options.selectedModel ?? "").trim();
+  const isIncluded = (m) => m.id === selected || planNeeded(m.id) === null;
+  const isLocked = (m) => !isIncluded(m);
+  const included = orderClaudePickerModels(models.filter(isIncluded), { selectedModel: selected });
+  const best = orderClaudePickerModels(models.filter((m) => planNeeded(m.id) === null))[0];
+  const defaultModel = best?.id ?? included[0]?.id;
+  if (defaultModel === undefined) {
     return null;
   }
-  const hasClaudeModels = ordered.some((m) => isClaudeModelId(m.id));
-  const rows = ordered.map((m) => {
-    const model = stripControlChars(m.id).trim();
+  const listed = new Set(included.map((m) => m.id));
+  const locked = orderClaudePickerModels(models.filter(isLocked)).filter((m) => !listed.has(m.id));
+  let needsWindow = false;
+  const chooseBehavesAs = (m) => {
+    if (isClaudeModelId(m.id) || options.hasContextWindow) {
+      return;
+    }
+    if (options.hasRelay && (m.context_length ?? 0) >= 1e6) {
+      return CLAUDE_BEHAVES_AS_1M;
+    }
+    if (options.effort?.trim().toLowerCase() === "xhigh") {
+      needsWindow = true;
+      return;
+    }
+    return CLAUDE_BEHAVES_AS_200K;
+  };
+  const rows = [...included, ...locked].slice(0, CLAUDE_MODEL_PICKER_MAX_OPTIONS).map((m) => {
     const rawLabel = stripControlChars(typeof m.name === "string" ? m.name : "").trim();
-    const label = (rawLabel.length > 0 ? rawLabel : model).slice(0, 80);
-    const ctx = formatContextLength(m.context_length);
-    const description = (`Command Code · ${model}` + (ctx !== "-" ? ` · ${ctx} ctx` : "")).slice(0, 120);
-    const row = { model, label, description };
-    if (!options?.omitBehavesAs && !isClaudeModelId(model)) {
-      row.behavesAs = CLAUDE_NON_CLAUDE_BEHAVES_AS;
-    }
-    return row;
-  });
-  const maxBytes = (options?.platform ?? process2.platform) === "win32" ? 6000 : 32000;
-  let json = JSON.stringify({
-    modelPicker: { options: rows, replaceBuiltInOptions: true }
-  });
-  while (Buffer.byteLength(json, "utf8") > maxBytes && rows.length > 0) {
-    rows.pop();
-    json = JSON.stringify({
-      modelPicker: { options: rows, replaceBuiltInOptions: true }
+    const label = (rawLabel.length > 0 ? rawLabel : m.id).slice(0, 80);
+    const description = describeModelRow({
+      id: m.id,
+      context: formatContextLength(m.context_length),
+      needed: planNeeded(m.id),
+      price: options.priceOf?.(m.id) ?? null
     });
-  }
-  if (rows.length === 0) {
-    return null;
-  }
-  const cleanSelected = options?.selectedModel ? stripControlChars(options.selectedModel).trim() : "";
-  const defaultModel = cleanSelected.length > 0 ? cleanSelected : rows[0].model;
-  return { settingsJson: json, defaultModel, hasClaudeModels };
-}
-function prepareClaudeModelPickerTempFile(pickerJson) {
-  let tmpDir = null;
-  try {
-    tmpDir = fs2.mkdtempSync(path2.join(os2.tmpdir(), "ccmd-claude-picker-"));
-    const filePath = path2.join(tmpDir, "settings.json");
-    fs2.writeFileSync(filePath, pickerJson, {
-      encoding: "utf8",
-      mode: 384,
-      flag: "wx"
-    });
-    const dirToClean = tmpDir;
-    return {
-      filePath,
-      cleanup: () => {
-        try {
-          fs2.rmSync(dirToClean, { recursive: true, force: true });
-        } catch {}
-      }
-    };
-  } catch {
-    if (tmpDir !== null) {
-      try {
-        fs2.rmSync(tmpDir, { recursive: true, force: true });
-      } catch {}
-    }
-    return null;
-  }
-}
-async function fetchClaudeModelPickerData(options) {
-  const env = options.env ?? process2.env;
-  const platform = options.platform ?? process2.platform;
-  const urlCheck = validateBaseUrl(options.baseUrl, env, platform);
-  if (!urlCheck.ok) {
-    return null;
-  }
-  const url = buildModelsUrl(urlCheck.url);
-  const fetchFn = options.fetchFn ?? globalThis.fetch;
-  const headers = { Accept: "application/json" };
-  if (options.token) {
-    headers.Authorization = `Bearer ${options.token}`;
-  }
-  const result = await fetchJson({
-    url,
-    headers,
-    timeoutMs: options.timeoutMs ?? CLAUDE_MODEL_PICKER_TIMEOUT_MS,
-    fetchFn
+    const behavesAs = chooseBehavesAs(m);
+    return { model: m.id, label, description, ...behavesAs ? { behavesAs } : {} };
   });
-  if (result.kind !== "ok") {
-    return null;
-  }
-  const payload = result.payload;
-  const data = typeof payload === "object" && payload !== null && Array.isArray(payload.data) ? payload.data : null;
-  if (data === null) {
-    return null;
-  }
-  return buildClaudeModelPickerData(data, {
-    platform,
-    selectedModel: options.selectedModel,
-    omitBehavesAs: options.omitBehavesAs
-  });
+  return {
+    modelPicker: { options: rows, replaceBuiltInOptions: true },
+    defaultModel,
+    hasClaudeModels: included.some((m) => isClaudeModelId(m.id)),
+    contextTokens: needsWindow && !options.compactDisabled ? 200000 : null
+  };
 }
 
 // src/secrets.ts
 import { spawnSync } from "node:child_process";
-import fs3 from "node:fs";
-import os3 from "node:os";
-import path3 from "node:path";
+import fs2 from "node:fs";
+import os2 from "node:os";
+import path2 from "node:path";
 var COMMAND_CODE_STUDIO_URL = "https://commandcode.ai/studio";
 var TOKEN_ENV_VARS = [
   "COMMAND_CODE_TOKEN",
@@ -1607,7 +1681,7 @@ function detectUsername(env, platform) {
     return fromUsername;
   }
   try {
-    return os3.userInfo().username;
+    return os2.userInfo().username;
   } catch {
     return "";
   }
@@ -1701,11 +1775,11 @@ function resolveCmdAuthFilePath(env = process.env, platform = process.platform, 
   if (explicitFile && explicitFile.length > 0) {
     return explicitFile;
   }
-  const home = homeDir ?? getEnvValue(env, "HOME", platform) ?? (platform === "win32" ? getEnvValue(env, "USERPROFILE", platform) : undefined) ?? os3.homedir();
+  const home = homeDir ?? getEnvValue(env, "HOME", platform) ?? (platform === "win32" ? getEnvValue(env, "USERPROFILE", platform) : undefined) ?? os2.homedir();
   if (!home) {
     return null;
   }
-  return path3.join(home, ".commandcode", "auth.json");
+  return path2.join(home, ".commandcode", "auth.json");
 }
 function readCmdCliAuthToken(options = {}) {
   const platform = options.platform ?? process.platform;
@@ -1723,11 +1797,11 @@ function readCmdCliAuthToken(options = {}) {
   }
   let raw;
   try {
-    const stat = fs3.statSync(filePath);
+    const stat = fs2.statSync(filePath);
     if (!stat.isFile() || stat.size > 64 * 1024) {
       return null;
     }
-    raw = fs3.readFileSync(filePath, "utf8");
+    raw = fs2.readFileSync(filePath, "utf8");
   } catch {
     return null;
   }
@@ -2117,12 +2191,12 @@ function clearToken(options = {}) {
         message: `invalid COMMAND_CODE_PASS_ENTRY '${passEntry}'`
       };
     }
-    const home = options.homeDir || getEnvValue(env, "HOME", platform) || os3.homedir();
-    const passStoreDir = getEnvValue(env, "PASSWORD_STORE_DIR", platform) || (home ? path3.join(home, ".password-store") : "");
-    const resolvedStore = passStoreDir.length > 0 ? path3.resolve(passStoreDir) : "";
-    const passGpgPath = resolvedStore.length > 0 ? path3.resolve(resolvedStore, `${passEntry}.gpg`) : "";
-    const insideStore = resolvedStore.length > 0 && passGpgPath.startsWith(resolvedStore + path3.sep);
-    if (insideStore && fs3.existsSync(passGpgPath)) {
+    const home = options.homeDir || getEnvValue(env, "HOME", platform) || os2.homedir();
+    const passStoreDir = getEnvValue(env, "PASSWORD_STORE_DIR", platform) || (home ? path2.join(home, ".password-store") : "");
+    const resolvedStore = passStoreDir.length > 0 ? path2.resolve(passStoreDir) : "";
+    const passGpgPath = resolvedStore.length > 0 ? path2.resolve(resolvedStore, `${passEntry}.gpg`) : "";
+    const insideStore = resolvedStore.length > 0 && passGpgPath.startsWith(resolvedStore + path2.sep);
+    if (insideStore && fs2.existsSync(passGpgPath)) {
       const passRes = runCommand("pass", ["rm", "-f", "--", passEntry], env);
       if (passRes.timedOut) {
         errors.push(`timed out removing pass(${passEntry})`);
@@ -2240,7 +2314,6 @@ var CODEX_API_KEY_ENV = "CCMD_CODEX_API_KEY";
 var CODEX_HEADER_ENV_PREFIX = "CCMD_CODEX_SECRET_HEADER_";
 var LEGACY_CODEX_HEADER_ENV_PREFIX = "CCMD_CODEX_HEADER_";
 var CODEX_DEAD_CHATGPT_BASE_URL = "http://127.0.0.1:9/backend-api/";
-var CODEX_MODEL_CATALOG_TIMEOUT_MS = 1500;
 var CODEX_BUNDLED_MODELS_TIMEOUT_MS = 3000;
 var CODEX_MODEL_CATALOG_MAX_MODELS = 200;
 var CODEX_MODEL_CATALOG_MAX_BYTES = 8 * 1024 * 1024;
@@ -2268,10 +2341,7 @@ var CODEX_VALUE_FLAGS = new Set([
   "--remote",
   "--remote-auth-token-env"
 ]);
-var CODEX_NON_INTERACTIVE_SUBCOMMANDS = new Set([
-  "exec",
-  "e",
-  "review",
+var CODEX_ADMIN_SUBCOMMANDS = new Set([
   "login",
   "logout",
   "mcp",
@@ -2503,7 +2573,7 @@ function buildCodexConfigArgs(options) {
     args.push("-c", `shell_environment_policy.set.${envVar}=""`);
   }
   if (options.model !== null) {
-    args.push("-c", `model=${tomlBasicString(options.model)}`);
+    args.push(...options.useModelFlag ? ["--model", options.model] : ["-c", `model=${tomlBasicString(options.model)}`]);
   }
   if (options.effort !== undefined && options.effort !== null) {
     args.push("-c", `model_reasoning_effort=${tomlBasicString(options.effort)}`);
@@ -2556,8 +2626,11 @@ function formatCodexDryRun(options) {
     `${CODEX_API_KEY_ENV}='<redacted>'`,
     `unset ${[...UNSET_CODEX_CHILD_ENV_VARS, ...TOKEN_ENV_VARS, "COMMAND_CODE_CUSTOM_HEADERS"].join(" ")}`
   ];
-  if (options.modelCatalogNote) {
-    lines.push("# interactive /model picker: fetches /v1/models and passes temp model_catalog_json on TTY launch (disable with CCMD_NO_MODEL_PICKER=1)");
+  if (options.relayNote) {
+    lines.push(`# relay: Codex gets a 127.0.0.1 base_url and a one-time token in ${CODEX_API_KEY_ENV} (disable with CCMD_NO_RELAY=1)`);
+  }
+  if (options.lookupNote) {
+    lines.push("# on launch: fetches the model list and your plan, passes a temporary model_catalog_json, and sets model when the plan lacks Codex's choice");
   }
   for (const hdr of options.headers.envHeaders) {
     lines.push(`${hdr.envVar}='<redacted>'  # (${hdr.name})`);
@@ -2565,6 +2638,7 @@ function formatCodexDryRun(options) {
   const configArgs = buildCodexConfigArgs({
     baseUrl: redactUrlCredentials(options.baseUrl),
     model: options.model,
+    useModelFlag: options.useModelFlag,
     subagentModel: options.subagentModel,
     reviewModel: options.reviewModel,
     pinTiers: options.pinTiers,
@@ -2586,19 +2660,19 @@ function resolveCodexExecutable(env = process.env, platform = process.platform, 
   if (onPath !== null) {
     return onPath;
   }
-  const home = homeDir || getEnvValue(env, "HOME", platform) || (platform === "win32" ? getEnvValue(env, "USERPROFILE", platform) : undefined) || os4.homedir();
+  const home = homeDir || getEnvValue(env, "HOME", platform) || (platform === "win32" ? getEnvValue(env, "USERPROFILE", platform) : undefined) || os3.homedir();
   const fallbacks = [];
   if (platform === "win32") {
     if (home) {
-      fallbacks.push(path4.join(home, ".local", "bin", "codex.exe"), path4.join(home, ".local", "bin", "codex.cmd"));
+      fallbacks.push(path3.join(home, ".local", "bin", "codex.exe"), path3.join(home, ".local", "bin", "codex.cmd"));
     }
     const appData = getEnvValue(env, "APPDATA", platform);
     if (appData) {
-      fallbacks.push(path4.join(appData, "npm", "codex.cmd"));
+      fallbacks.push(path3.join(appData, "npm", "codex.cmd"));
     }
   } else {
     if (home) {
-      fallbacks.push(path4.join(home, ".local", "bin", "codex"));
+      fallbacks.push(path3.join(home, ".local", "bin", "codex"));
     }
     fallbacks.push("/opt/homebrew/bin/codex", "/usr/local/bin/codex");
   }
@@ -2609,22 +2683,24 @@ function resolveCodexExecutable(env = process.env, platform = process.platform, 
   }
   return null;
 }
+function resolveCodexConfigFile(homeDir = resolveHomeDir(), env = process.env, platform = process.platform) {
+  const codexHome = getEnvValue(env, "CODEX_HOME", platform) || path3.join(homeDir, ".codex");
+  return path3.join(codexHome, "config.toml");
+}
 function collectCodexConfigCandidates(homeDir, cwd, env, platform) {
-  const candidates = [];
-  const codexHome = getEnvValue(env, "CODEX_HOME", platform) || path4.join(homeDir, ".codex");
-  candidates.push(path4.join(codexHome, "config.toml"));
-  candidates.push(path4.join(codexHome, "managed_config.toml"));
+  const userFile = resolveCodexConfigFile(homeDir, env, platform);
+  const candidates = [userFile, path3.join(path3.dirname(userFile), "managed_config.toml")];
   if (platform !== "win32") {
     candidates.push("/etc/codex/config.toml");
     candidates.push("/etc/codex/managed_config.toml");
   }
-  let dir = path4.resolve(cwd);
+  let dir = path3.resolve(cwd);
   for (;; ) {
-    candidates.push(path4.join(dir, ".codex", "config.toml"));
-    if (fs4.existsSync(path4.join(dir, ".git"))) {
+    candidates.push(path3.join(dir, ".codex", "config.toml"));
+    if (fs3.existsSync(path3.join(dir, ".git"))) {
       break;
     }
-    const parent = path4.dirname(dir);
+    const parent = path3.dirname(dir);
     if (parent === dir) {
       break;
     }
@@ -2718,11 +2794,71 @@ function splitTomlKv(line) {
   }
   return null;
 }
+function* iterateToml(raw) {
+  let section = "";
+  let multilineDelim = null;
+  for (const rawLine of raw.split(/\r?\n/)) {
+    if (multilineDelim !== null) {
+      if (rawLine.includes(multilineDelim)) {
+        multilineDelim = null;
+      }
+      continue;
+    }
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("#")) {
+      continue;
+    }
+    const headerMatch = /^\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*(?:#.*)?$/.exec(trimmed);
+    if (headerMatch?.[1] !== undefined) {
+      const segments = parseTomlKeySegments(headerMatch[1]);
+      if (segments !== null) {
+        section = segments.join(".");
+        yield { section, key: null, value: "" };
+      }
+      continue;
+    }
+    const kv = splitTomlKv(trimmed);
+    if (kv === null) {
+      continue;
+    }
+    if (kv.value.startsWith('"""') && kv.value.indexOf('"""', 3) === -1) {
+      multilineDelim = '"""';
+    } else if (kv.value.startsWith("'''") && kv.value.indexOf("'''", 3) === -1) {
+      multilineDelim = "'''";
+    }
+    yield { section, key: kv.keyPath, value: kv.value };
+  }
+}
+function readSavedCodexModel(homeDir, cwd, env = process.env, platform = process.platform) {
+  const [user, managed, ...others] = collectCodexConfigCandidates(homeDir, cwd, env, platform);
+  const isSystem = (file) => file.startsWith("/etc/codex/");
+  const files = [
+    managed,
+    ...others.filter((file) => !isSystem(file)),
+    user,
+    ...others.filter(isSystem)
+  ];
+  for (const file of files) {
+    let raw;
+    try {
+      raw = fs3.readFileSync(file ?? "", "utf8");
+    } catch {
+      continue;
+    }
+    for (const { section, key, value } of iterateToml(raw)) {
+      const quoted = /^(?:"[^"]*"|'[^']*')/.exec(value)?.[0];
+      if (section === "" && key === "model" && quoted !== undefined && quoted.length > 2) {
+        return unquoteTomlScalar(quoted);
+      }
+    }
+  }
+  return null;
+}
 function scanCodexTomlFiles(candidates, platform = process.platform) {
   const seen = new Set;
   const findings = [];
   for (const filePath of candidates) {
-    const resolved = path4.resolve(filePath);
+    const resolved = path3.resolve(filePath);
     const dedupKey = platform === "win32" ? resolved.toLowerCase() : resolved;
     if (seen.has(dedupKey)) {
       continue;
@@ -2730,48 +2866,19 @@ function scanCodexTomlFiles(candidates, platform = process.platform) {
     seen.add(dedupKey);
     let raw;
     try {
-      raw = fs4.readFileSync(resolved, "utf8");
+      raw = fs3.readFileSync(resolved, "utf8");
     } catch {
       continue;
     }
     const hits = new Set;
-    let section = "";
-    let multilineDelim = null;
-    for (const rawLine of raw.split(/\r?\n/)) {
-      if (multilineDelim !== null) {
-        const closeIdx = rawLine.indexOf(multilineDelim);
-        if (closeIdx !== -1) {
-          multilineDelim = null;
-        }
-        continue;
-      }
-      const trimmed = rawLine.trim();
-      if (trimmed.length === 0 || trimmed.startsWith("#")) {
-        continue;
-      }
-      const headerMatch = /^\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*(?:#.*)?$/.exec(trimmed);
-      if (headerMatch && headerMatch[1] !== undefined) {
-        const segments = parseTomlKeySegments(headerMatch[1]);
-        if (segments === null) {
-          continue;
-        }
-        section = segments.join(".");
+    for (const { section, key } of iterateToml(raw)) {
+      if (key === null) {
         if (section === `model_providers.${CODEX_PROVIDER_ID}` || section.startsWith(`model_providers.${CODEX_PROVIDER_ID}.`) || section === "model_providers.command_code" || section.startsWith("model_providers.command_code.")) {
           hits.add(`[${stripControlChars(section)}]`);
         }
         continue;
       }
-      const kv = splitTomlKv(trimmed);
-      if (kv === null) {
-        continue;
-      }
-      const key = kv.keyPath;
       const safeKey = stripControlChars(key);
-      if (kv.value.startsWith('"""') && kv.value.indexOf('"""', 3) === -1) {
-        multilineDelim = '"""';
-      } else if (kv.value.startsWith("'''") && kv.value.indexOf("'''", 3) === -1) {
-        multilineDelim = "'''";
-      }
       if (section === "") {
         if (key === "openai_base_url" || key === "model_provider" || key === "profile" || key === "chatgpt_base_url" || key === "model_catalog_json" || key === "model_providers" || key === "profiles" || key === `model_providers.${CODEX_PROVIDER_ID}` || key.startsWith(`model_providers.${CODEX_PROVIDER_ID}.`) || key === "model_providers.command_code" || key.startsWith("model_providers.command_code.") || key.startsWith("profiles.")) {
           hits.add(safeKey);
@@ -2800,13 +2907,13 @@ function scanCodexConfigConflicts(homeDir, cwd, env = process.env, platform = pr
   return scanCodexTomlFiles(collectCodexConfigCandidates(homeDir, cwd, env, platform), platform);
 }
 function scanCodexNamedProfileFiles(homeDir, env = process.env, platform = process.platform) {
-  const codexHome = getEnvValue(env, "CODEX_HOME", platform) || path4.join(homeDir, ".codex");
+  const codexHome = getEnvValue(env, "CODEX_HOME", platform) || path3.join(homeDir, ".codex");
   const candidates = [];
   try {
-    const entries = fs4.readdirSync(codexHome).sort();
+    const entries = fs3.readdirSync(codexHome).sort();
     for (const entry of entries) {
       if (entry.length > ".config.toml".length && entry.toLowerCase().endsWith(".config.toml")) {
-        candidates.push(path4.join(codexHome, entry));
+        candidates.push(path3.join(codexHome, entry));
       }
     }
   } catch {
@@ -2890,19 +2997,15 @@ function extractCodexRequestedModels(codexArgs) {
   }
   return models;
 }
-function shouldInjectCodexModelCatalog(codexArgs, options) {
-  const env = options?.env ?? process.env;
-  const platform = options?.platform ?? process.platform;
-  if (isModelPickerDisabled(env, platform)) {
-    return false;
-  }
-  const stdinIsTTY = options?.stdinIsTTY ?? Boolean(process.stdin.isTTY);
-  const stdoutIsTTY = options?.stdoutIsTTY ?? Boolean(process.stdout.isTTY);
-  if (!stdinIsTTY || !stdoutIsTTY) {
-    return false;
-  }
-  const setsCatalog = (expr) => /^\s*(?:"model_catalog_json"|'model_catalog_json'|model_catalog_json)\s*=/.test(expr);
-  let checkedFirstPositional = false;
+function describeCodexLaunch(codexArgs) {
+  const other = {
+    isChat: false,
+    isTui: false,
+    takesCatalog: false
+  };
+  const setsCatalog = (expr) => /^\s*(?:"model_catalog_json"|'model_catalog_json'|model_catalog_json)\s*=/.test(expr ?? "");
+  let takesCatalog = true;
+  let command = null;
   for (let i = 0;i < codexArgs.length; i++) {
     const arg = codexArgs[i];
     if (arg === undefined) {
@@ -2912,37 +3015,24 @@ function shouldInjectCodexModelCatalog(codexArgs, options) {
       break;
     }
     if (arg === "-h" || arg === "--help" || arg === "-V" || arg === "--version" || arg === "--oss" || arg === "--local-provider" || arg.startsWith("--local-provider=") || arg === "--remote" || arg.startsWith("--remote=") || arg === "--cloud" || arg.startsWith("--cloud=")) {
-      return false;
+      return other;
     }
-    if (arg === "-c" || arg === "--config") {
-      const next = codexArgs[i + 1];
-      if (next !== undefined && setsCatalog(next)) {
-        return false;
-      }
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith("--config=") && setsCatalog(arg.slice("--config=".length))) {
-      return false;
-    }
-    if (arg.startsWith("-c") && arg.length > 2 && setsCatalog(arg.slice(2).replace(/^=/, ""))) {
-      return false;
+    if ((arg === "-c" || arg === "--config") && setsCatalog(codexArgs[i + 1]) || arg.startsWith("--config=") && setsCatalog(arg.slice("--config=".length)) || arg.startsWith("-c") && arg.length > 2 && setsCatalog(arg.slice(2).replace(/^=/, ""))) {
+      takesCatalog = false;
     }
     if (CODEX_VALUE_FLAGS.has(arg)) {
       i += 1;
       continue;
     }
-    if (arg.startsWith("-")) {
-      continue;
-    }
-    if (!checkedFirstPositional) {
-      checkedFirstPositional = true;
-      if (CODEX_NON_INTERACTIVE_SUBCOMMANDS.has(arg)) {
-        return false;
-      }
+    if (!arg.startsWith("-")) {
+      command ??= arg;
     }
   }
-  return true;
+  if (command !== null && CODEX_ADMIN_SUBCOMMANDS.has(command)) {
+    return other;
+  }
+  const isTui = command === null || !["exec", "e", "review"].includes(command);
+  return { isChat: true, isTui, takesCatalog };
 }
 function parseBundledModelsJson(raw) {
   let parsed;
@@ -3041,13 +3131,43 @@ function readBundledCodexModelsAsync(codexPath, options) {
 function getBundledPriority(entry) {
   return typeof entry.priority === "number" && Number.isFinite(entry.priority) ? entry.priority : Number.POSITIVE_INFINITY;
 }
-function buildCodexModelCatalogJson(providerModels, bundledModels, options) {
-  const bundledBySlug = new Map;
+function indexBundledModels(bundledModels) {
+  const bySlug = new Map;
   for (const entry of bundledModels) {
     if (typeof entry.slug === "string" && entry.slug.trim().length > 0) {
-      bundledBySlug.set(entry.slug.trim(), entry);
+      bySlug.set(entry.slug.trim(), entry);
     }
   }
+  return (id) => bySlug.get(id) ?? bySlug.get(id.slice(id.indexOf("/") + 1));
+}
+function rankCodexModels(providerModels, bundledModels) {
+  const findBundled = indexBundledModels(bundledModels);
+  const seen = new Set;
+  const ranked = [];
+  for (const model of filterModels(providerModels, "codex")) {
+    const id = stripControlChars(typeof model.id === "string" ? model.id : "").trim();
+    if (id.length === 0 || seen.has(id)) {
+      continue;
+    }
+    seen.add(id);
+    const bundled = findBundled(id);
+    const unknownOrder = id.endsWith(":free") ? Number.MAX_VALUE : Number.POSITIVE_INFINITY;
+    ranked.push({
+      id,
+      model,
+      order: bundled === undefined ? unknownOrder : getBundledPriority(bundled)
+    });
+  }
+  return ranked.sort((a, b) => a.order === b.order ? 0 : a.order - b.order);
+}
+function findCodexDefaultModel(bundledModels) {
+  const listed = bundledModels.filter((entry) => entry.visibility === "list");
+  const first = listed.sort((a, b) => getBundledPriority(a) - getBundledPriority(b))[0];
+  return typeof first?.slug === "string" ? first.slug : null;
+}
+function buildCodexModelCatalogJson(providerModels, bundledModels, options = {}) {
+  const planNeeded = options.planNeeded ?? (() => null);
+  const findBundled = indexBundledModels(bundledModels);
   const withInstructions = bundledModels.filter((entry) => typeof entry.base_instructions === "string" && entry.base_instructions.length > 0);
   const listedWithInstructions = withInstructions.filter((entry) => entry.visibility === "list").sort((a, b) => getBundledPriority(a) - getBundledPriority(b));
   const defaultInstructionsSource = listedWithInstructions[0] ?? withInstructions.sort((a, b) => getBundledPriority(a) - getBundledPriority(b))[0];
@@ -3055,25 +3175,18 @@ function buildCodexModelCatalogJson(providerModels, bundledModels, options) {
   if (defaultInstructions === null) {
     return null;
   }
-  const findBundled = (id) => {
-    const exact = bundledBySlug.get(id);
-    if (exact !== undefined) {
-      return exact;
-    }
-    const slashIdx = id.indexOf("/");
-    if (slashIdx !== -1) {
-      return bundledBySlug.get(id.slice(slashIdx + 1));
-    }
-    return;
-  };
   const toCatalogEntry = (id, name, contextLength, priority, visibility) => {
     const bundled = findBundled(id);
     const rawLabel = stripControlChars(typeof name === "string" ? name : "").trim();
     const displayName = (rawLabel.length > 0 ? rawLabel : id).slice(0, 80);
     const flooredCtx = typeof contextLength === "number" && Number.isFinite(contextLength) && contextLength > 0 ? Math.floor(contextLength) : undefined;
     const validContextLen = flooredCtx !== undefined && Number.isSafeInteger(flooredCtx) && flooredCtx <= CODEX_MAX_VALID_CONTEXT_TOKENS ? flooredCtx : undefined;
-    const ctx = formatContextLength(validContextLen);
-    const description = (`Command Code · ${id}` + (ctx !== "-" ? ` · ${ctx} ctx` : "")).slice(0, 120);
+    const description = describeModelRow({
+      id,
+      context: formatContextLength(validContextLen),
+      needed: planNeeded(id),
+      price: options.priceOf?.(id) ?? null
+    });
     if (bundled !== undefined) {
       const baseInstructions = typeof bundled.base_instructions === "string" && bundled.base_instructions.length > 0 ? bundled.base_instructions : defaultInstructions;
       const shouldBumpMaxCtx = validContextLen !== undefined && typeof bundled.max_context_window === "number" && bundled.max_context_window < validContextLen;
@@ -3112,37 +3225,15 @@ function buildCodexModelCatalogJson(providerModels, bundledModels, options) {
       effective_context_window_percent: 95
     };
   };
-  const filtered = filterModels(providerModels, "codex");
-  const seen = new Set;
-  const ranked = [];
-  for (let i = 0;i < filtered.length; i++) {
-    const m = filtered[i];
-    if (!m) {
-      continue;
-    }
-    const id = stripControlChars(typeof m.id === "string" ? m.id : "").trim();
-    if (id.length === 0 || seen.has(id)) {
-      continue;
-    }
-    seen.add(id);
-    const bundled = findBundled(id);
-    ranked.push({
-      model: m,
-      id,
-      group: bundled !== undefined ? 0 : 1,
-      order: bundled !== undefined ? getBundledPriority(bundled) : i,
-      index: i
-    });
-  }
-  ranked.sort((a, b) => a.group - b.group || a.order - b.order || a.index - b.index);
+  const all = rankCodexModels(providerModels, bundledModels);
+  const ranked = [
+    ...all.filter((entry) => planNeeded(entry.id) === null),
+    ...all.filter((entry) => planNeeded(entry.id) !== null)
+  ];
   const visibleEntries = ranked.slice(0, CODEX_MODEL_CATALOG_MAX_MODELS).map((entry, idx) => toCatalogEntry(entry.id, entry.model.name, entry.model.context_length, idx, "list"));
   const listedSlugs = new Set(visibleEntries.map((e) => String(e.slug)));
   const hiddenEntries = [];
-  const requestedList = [
-    ...options?.selectedModel ? [options.selectedModel] : [],
-    ...options?.selectedModels ?? []
-  ];
-  for (const rawModel of requestedList) {
+  for (const rawModel of options.selectedModels ?? []) {
     const selected = rawModel ? stripControlChars(rawModel).trim() : "";
     if (selected.length === 0 || listedSlugs.has(selected)) {
       continue;
@@ -3157,76 +3248,6 @@ function buildCodexModelCatalogJson(providerModels, bundledModels, options) {
   }
   return visibleEntries.length + hiddenEntries.length > 0 ? json : null;
 }
-async function prepareCodexModelCatalogFile(options) {
-  const env = options.env ?? process.env;
-  const platform = options.platform ?? process.platform;
-  const urlCheck = validateBaseUrl(options.baseUrl, env, platform);
-  if (!urlCheck.ok) {
-    return null;
-  }
-  const url = buildModelsUrl(urlCheck.url);
-  const fetchFn = options.fetchFn ?? globalThis.fetch;
-  const headers = { Accept: "application/json" };
-  if (options.token) {
-    headers.Authorization = `Bearer ${options.token}`;
-  }
-  const bundledAbort = new AbortController;
-  const bundledPromise = options.readBundledFn ? Promise.resolve(options.readBundledFn(options.codexPath)) : readBundledCodexModelsAsync(options.codexPath, {
-    env,
-    platform,
-    signal: bundledAbort.signal
-  });
-  const result = await fetchJson({
-    url,
-    headers,
-    timeoutMs: options.timeoutMs ?? CODEX_MODEL_CATALOG_TIMEOUT_MS,
-    fetchFn
-  });
-  const payload = result.kind === "ok" ? result.payload : null;
-  const data = typeof payload === "object" && payload !== null && Array.isArray(payload.data) ? payload.data : null;
-  if (data === null) {
-    bundledAbort.abort();
-    await bundledPromise;
-    return null;
-  }
-  const bundled = await bundledPromise;
-  if (bundled === null) {
-    return null;
-  }
-  const catalogJson = buildCodexModelCatalogJson(data, bundled, {
-    selectedModel: options.selectedModel,
-    selectedModels: options.selectedModels
-  });
-  if (catalogJson === null) {
-    return null;
-  }
-  let tmpDir = null;
-  try {
-    tmpDir = fs4.mkdtempSync(path4.join(os4.tmpdir(), "ccmd-codex-catalog-"));
-    const filePath = path4.join(tmpDir, "catalog.json");
-    fs4.writeFileSync(filePath, catalogJson, {
-      encoding: "utf8",
-      mode: 384,
-      flag: "wx"
-    });
-    const dirToClean = tmpDir;
-    return {
-      filePath,
-      cleanup: () => {
-        try {
-          fs4.rmSync(dirToClean, { recursive: true, force: true });
-        } catch {}
-      }
-    };
-  } catch {
-    if (tmpDir !== null) {
-      try {
-        fs4.rmSync(tmpDir, { recursive: true, force: true });
-      } catch {}
-    }
-    return null;
-  }
-}
 function formatCodexUsage(version, program = "ccmd") {
   const isCxmd = program === "cxmd";
   const header = isCxmd ? `cxmd ${version} - Route OpenAI Codex CLI through a Command Code subscription
@@ -3235,12 +3256,12 @@ Usage:
   cxmd [options] [--] [codex-args...]
   cxmd auth <set|import|status|clear|help>
   cxmd models [--codex|--claude|--all] [--json]
+  cxmd usage [--json]
   cxmd doctor [--codex|--claude] [--offline] [--json]
   cxmd completions <bash|zsh|fish|powershell|pwsh>
 
-Launch OpenAI Codex CLI routed through Command Code's /v1/responses endpoint
-purely via in-memory \`-c\` overrides. cxmd itself does not edit ~/.codex/config.toml
-or ~/.codex/auth.json. Equivalent to \`ccmd codex\`.
+Launch OpenAI Codex CLI routed through Command Code purely via in-memory
+overrides, without touching your Codex login. Equivalent to \`ccmd codex\`.
 
 Note: cxmd stops parsing its own flags at the first Codex argument, so place
 cxmd options before Codex subcommands or flags. A leading \`--\` is stripped;
@@ -3253,8 +3274,12 @@ Subcommands:
   auth import              Copy apiKey from ~/.commandcode/auth.json into OS store.
   auth status              Show whether a token is configured (never prints it).
   auth clear               Remove ccmd's stored token from the OS secret store.
-  models                   List /responses models (default), --claude, or --all.
-  doctor                   Diagnose Codex setup, config.toml, and API (default:
+  models                   List the models for Codex (default) or Claude Code
+                           (--claude), their prices, and which of them your
+                           plan includes.
+  usage                    Show your plan, its 5-hour and weekly limits, the
+                           credits left, and what you spent over the last 24 hours.
+  doctor                   Diagnose Codex setup, plan, config, and API (default:
                            --codex). Pass --claude to diagnose Claude Code.
   completions              Print shell completions for both ccmd and cxmd.` : `ccmd ${version} codex - Route OpenAI Codex CLI through a Command Code subscription
 
@@ -3262,9 +3287,8 @@ Usage:
   ccmd codex [codex-launcher-options] [--] [codex-args...]
   cxmd [codex-launcher-options] [--] [codex-args...]
 
-Launch Codex CLI routed through Command Code's /v1/responses endpoint purely via
-in-memory \`-c\` overrides. ccmd itself does not edit ~/.codex/config.toml or
-~/.codex/auth.json.
+Launch Codex CLI routed through Command Code purely via in-memory overrides,
+without touching your Codex login.
 \`cxmd\` is the direct shorthand for \`ccmd codex\`.
 
 Note: ccmd stops parsing its own flags at the first Codex argument, so place
@@ -3273,19 +3297,19 @@ mid-command \`--\` (e.g., \`ccmd codex mcp add foo -- npx server\`) passes throu
   const examples = isCxmd ? `Examples:
   cxmd models
   cxmd doctor
-  cxmd --model gpt-5.3-codex --effort high
-  cxmd --model gpt-5.3-codex exec "Explain the current changes"
+  cxmd --model gpt-6-luna --effort high
+  cxmd --model gpt-6-luna exec "Explain the current changes"
   cxmd -- doctor
   cxmd -- --help` : `Examples:
   ccmd models --codex
   ccmd doctor --codex
-  ccmd codex --model gpt-5.3-codex --effort high
-  ccmd codex --model gpt-5.3-codex exec "Explain the current changes"
+  ccmd codex --model gpt-6-luna --effort high
+  ccmd codex --model gpt-6-luna exec "Explain the current changes"
   ccmd codex -- --help`;
   return `${header}
 
 Options:
-  --model <id>             Set Codex \`model\` (e.g., gpt-5.3-codex).
+  --model <id>             Set Codex \`model\` (e.g., gpt-6-luna).
   --model=<id>             Same as --model <id>.
   --subagent <id>          Set \`agents.default_subagent_model\`.
   --subagent=<id>          Same as --subagent <id>.
@@ -3309,23 +3333,33 @@ Options:
                            args verbatim to \`codex\`.
 
 Environment & Isolation:
-  Provider endpoint        \`<COMMAND_CODE_BASE_URL>/v1\` (default:
-                           https://api.commandcode.ai/provider/v1, wire_api="responses",
-                           supports_websockets=false, requires_openai_auth=false).
-  Secret env var           Sets ${CODEX_API_KEY_ENV} (never passed in argv) and
-                           unsets ${UNSET_CODEX_CHILD_ENV_VARS.length} competing vars:
+  Relay                    Sessions go through a relay in the ccmd process, on
+                           127.0.0.1. It forwards to \`<COMMAND_CODE_BASE_URL>/v1\`
+                           (default: https://api.commandcode.ai/provider/v1) and
+                           translates for Claude and other models without a
+                           /responses endpoint, so Codex can use every model.
+                           Off with CCMD_NO_RELAY=1 or when a proxy variable such
+                           as HTTPS_PROXY is set; only models with a /responses
+                           endpoint work then.
+  Model provider           wire_api="responses", supports_websockets=false,
+                           requires_openai_auth=false.
+  Secret env var           Sets ${CODEX_API_KEY_ENV} (never passed in argv) to a
+                           one-time token that only the relay accepts, or without
+                           the relay to your Command Code token, and unsets ${UNSET_CODEX_CHILD_ENV_VARS.length} competing vars:
                            ${UNSET_CODEX_CHILD_ENV_VARS.join(", ")}.
   Opt-in custom headers    COMMAND_CODE_CUSTOM_HEADERS entries are injected via
                            env_http_headers (${CODEX_HEADER_ENV_PREFIX}*) so values stay
                            out of argv.
-  Interactive /model       In TTY sessions (unless -c / --config model_catalog_json,
-                           non-interactive subcommands, or CCMD_NO_MODEL_PICKER=1
-                           is set), fetches Command Code's /responses models and
-                           passes a temporary model_catalog_json via -c (cleaned
-                           up on exit). Enter in /model makes Codex save the
-                           choice to ~/.codex/config.toml, where plain \`codex\`
-                           uses it too; press \`s\` on the reasoning screen to
-                           switch for this session only.
+  Plan                     When your plan lacks the model Codex would start on,
+                           starts on the first one in Codex's own order that it
+                           includes.
+  /model                   Lists every Command Code model through a temporary
+                           model_catalog_json (unless you set your own, or
+                           CCMD_NO_MODEL_PICKER=1). Enter remembers the model
+                           for your next cxmd session; when this one ends, ccmd
+                           puts \`model\` in ~/.codex/config.toml back, so plain
+                           \`codex\` is unaffected. \`s\` on the reasoning screen
+                           switches this session only.
   Shell commands           Blanks ${CODEX_API_KEY_ENV} and ${CODEX_HEADER_ENV_PREFIX}*
                            in commands Codex runs (shell_environment_policy.set.*).
                            Hooks and notify programs still receive them. Your own
@@ -3743,6 +3777,22 @@ function parseArgs(argv, options) {
     }
     return { kind: "models", target: target ?? defaultTarget, json, help };
   }
+  if (first === "usage") {
+    const flags = argv.slice(1);
+    const unknown = flags.find((arg) => !["--json", "-h", "--help"].includes(arg));
+    if (unknown !== undefined) {
+      return {
+        kind: "error",
+        message: `unknown option for usage: ${unknown} (see '${prog} usage --help')`,
+        exitCode: 2
+      };
+    }
+    return {
+      kind: "usage",
+      json: flags.includes("--json"),
+      help: flags.includes("-h") || flags.includes("--help")
+    };
+  }
   if (first === "doctor") {
     let target = null;
     let offline = false;
@@ -3838,7 +3888,7 @@ function getAmbiguousCxmdArgWarning(rawArgv, program) {
     return null;
   }
   const first = rawArgv[0];
-  if (first === "auth" || first === "models" || first === "doctor" || first === "completions") {
+  if (first === "auth" || first === "models" || first === "usage" || first === "doctor" || first === "completions") {
     return null;
   }
   for (let i = 0;i < rawArgv.length; i++) {
@@ -4225,6 +4275,96 @@ async function runAuthCommand(subcommand, options = {}) {
   return cleared.ok ? 0 : 1;
 }
 
+// src/claude-settings.ts
+import fs4 from "node:fs";
+import path4 from "node:path";
+function findMainGitRoot(cwd) {
+  let dir = path4.resolve(cwd);
+  while (!fs4.existsSync(path4.join(dir, ".git"))) {
+    const parent = path4.dirname(dir);
+    if (parent === dir) {
+      return null;
+    }
+    dir = parent;
+  }
+  try {
+    const link = fs4.readFileSync(path4.join(dir, ".git"), "utf8");
+    const gitDir = path4.resolve(dir, link.replace(/^gitdir:\s*/, "").trim());
+    const common = path4.resolve(gitDir, fs4.readFileSync(path4.join(gitDir, "commondir"), "utf8").trim());
+    if (path4.basename(common) === ".git") {
+      return path4.dirname(common);
+    }
+  } catch {}
+  return dir;
+}
+function resolveClaudeConfigDir(homeDir, env, platform) {
+  return getEnvValue(env, "CLAUDE_CONFIG_DIR", platform) || path4.join(homeDir, ".claude");
+}
+var TRANSCRIPT_TAIL_BYTES = 256 * 1024;
+function readConversationModel(session, homeDir, cwd, env = process.env, platform = process.platform) {
+  const dir = path4.join(resolveClaudeConfigDir(homeDir, env, platform), "projects", cwd.replace(/[^A-Za-z0-9]/g, "-"));
+  try {
+    const names = fs4.readdirSync(dir).filter((name) => name.endsWith(".jsonl"));
+    const modified = (name) => fs4.statSync(path4.join(dir, name)).mtimeMs;
+    const name = session === "latest" ? names.sort((a, b) => modified(b) - modified(a))[0] : names.find((candidate) => candidate === `${session}.jsonl`);
+    if (name === undefined) {
+      return null;
+    }
+    const fd = fs4.openSync(path4.join(dir, name), "r");
+    try {
+      const { size } = fs4.fstatSync(fd);
+      const tail = Buffer.alloc(Math.min(size, TRANSCRIPT_TAIL_BYTES));
+      fs4.readSync(fd, tail, 0, tail.length, size - tail.length);
+      for (const line of tail.toString("utf8").split(`
+`).reverse()) {
+        const entry = parseClaudeSettings(line);
+        const model = entry?.message?.model;
+        if (entry?.isSidechain !== true && typeof model === "string" && !model.startsWith("<")) {
+          return model;
+        }
+      }
+    } finally {
+      fs4.closeSync(fd);
+    }
+  } catch {}
+  return null;
+}
+function listClaudeSettingsFiles(homeDir, cwd, env, platform) {
+  const userConfigDir = resolveClaudeConfigDir(homeDir, env, platform);
+  const files = [
+    path4.join(userConfigDir, "settings.json"),
+    path4.join(cwd, ".claude", "settings.json"),
+    path4.join(cwd, ".claude", "settings.local.json")
+  ];
+  const gitRoot = platform === "win32" ? null : findMainGitRoot(cwd);
+  if (gitRoot !== null && gitRoot !== path4.resolve(homeDir)) {
+    files.push(path4.join(gitRoot, ".claude", "settings.local.json"));
+  }
+  return files;
+}
+function parseClaudeSettings(text) {
+  try {
+    const parsed = JSON.parse((text ?? "").replace(/^\uFEFF/, ""));
+    return typeof parsed === "object" && parsed !== null && !Array.isArray(parsed) ? parsed : null;
+  } catch {
+    return null;
+  }
+}
+function readClaudeSettings(filePath) {
+  try {
+    return parseClaudeSettings(fs4.readFileSync(filePath, "utf8"));
+  } catch {
+    return null;
+  }
+}
+function readSavedClaudeModel(files) {
+  const saved = files.map((file) => readClaudeSettings(file)?.model).filter((model) => typeof model === "string" && model.trim().length > 0);
+  return saved.at(-1)?.trim() ?? null;
+}
+function hasClaudeStatusLine(files) {
+  return files.some((file) => readClaudeSettings(file)?.statusLine !== undefined);
+}
+
 // src/completions.ts
 import process5 from "node:process";
 function formatCompletionsUsage(program = "ccmd") {
@@ -4277,7 +4417,7 @@ _ccmd_completions() {
   esac
 
   if [[ "$COMP_CWORD" -eq 1 ]]; then
-    COMPREPLY=( $(compgen -W "claude codex auth models doctor completions --model --haiku --subagent --pin-tiers --context-window --effort --reasoning-effort --zdr --dry-run --version -V --help -h --" -- "$cur") )
+    COMPREPLY=( $(compgen -W "claude codex auth models usage doctor completions --model --haiku --subagent --pin-tiers --context-window --effort --reasoning-effort --zdr --dry-run --version -V --help -h --" -- "$cur") )
     return 0
   fi
 
@@ -4293,6 +4433,9 @@ _ccmd_completions() {
       ;;
     models)
       COMPREPLY=( $(compgen -W "--claude --codex --all --json --help -h" -- "$cur") )
+      ;;
+    usage)
+      COMPREPLY=( $(compgen -W "--json --help -h" -- "$cur") )
       ;;
     doctor)
       COMPREPLY=( $(compgen -W "--claude --codex --offline --json --help -h" -- "$cur") )
@@ -4332,7 +4475,7 @@ _cxmd_completions() {
   esac
 
   if [[ "$COMP_CWORD" -eq 1 ]]; then
-    COMPREPLY=( $(compgen -W "auth models doctor completions --model --subagent --review-model --pin-tiers --context-window --effort --reasoning-effort --zdr --dry-run --version -V --help -h --" -- "$cur") )
+    COMPREPLY=( $(compgen -W "auth models usage doctor completions --model --subagent --review-model --pin-tiers --context-window --effort --reasoning-effort --zdr --dry-run --version -V --help -h --" -- "$cur") )
     return 0
   fi
 
@@ -4348,6 +4491,9 @@ _cxmd_completions() {
       ;;
     models)
       COMPREPLY=( $(compgen -W "--codex --claude --all --json --help -h" -- "$cur") )
+      ;;
+    usage)
+      COMPREPLY=( $(compgen -W "--json --help -h" -- "$cur") )
       ;;
     doctor)
       COMPREPLY=( $(compgen -W "--codex --claude --offline --json --help -h" -- "$cur") )
@@ -4370,7 +4516,8 @@ _ccmd() {
     'claude:Launch Claude Code through Command Code'
     'codex:Launch OpenAI Codex CLI through Command Code (alias: cxmd)'
     'auth:Manage Command Code token in the OS secret store'
-    'models:List /messages or /responses models from provider'
+    'models:List available models'
+    'usage:Show plan limits, credits left and recent spending'
     'doctor:Diagnose token, CLI binary, env/config, and connectivity'
     'completions:Print shell completion script'
   )
@@ -4419,7 +4566,11 @@ _ccmd() {
       ;;
     models)
       shift words; (( CURRENT-- ))
-      _arguments '--claude[Show /messages models]' '--codex[Show /responses models]' '--all[Show all models]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
+      _arguments '--claude[Show models for Claude Code]' '--codex[Show models for Codex]' '--all[Show all models]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    usage)
+      shift words; (( CURRENT-- ))
+      _arguments '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
       ;;
     doctor)
       shift words; (( CURRENT-- ))
@@ -4446,7 +4597,8 @@ _cxmd() {
   local -a subcmds codex_opts
   subcmds=(
     'auth:Manage Command Code token in the OS secret store'
-    'models:List /responses models from provider (default)'
+    'models:List available models'
+    'usage:Show plan limits, credits left and recent spending'
     'doctor:Diagnose Codex CLI setup and connectivity (default)'
     'completions:Print shell completion script'
   )
@@ -4482,7 +4634,11 @@ _cxmd() {
       ;;
     models)
       shift words; (( CURRENT-- ))
-      _arguments '--codex[Show /responses models]' '--claude[Show /messages models]' '--all[Show all models]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
+      _arguments '--codex[Show models for Codex]' '--claude[Show models for Claude Code]' '--all[Show all models]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    usage)
+      shift words; (( CURRENT-- ))
+      _arguments '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
       ;;
     doctor)
       shift words; (( CURRENT-- ))
@@ -4502,21 +4658,22 @@ _cxmd() {
 `;
     case "fish":
       return `# fish completion for ccmd and cxmd
-set -l subcmds claude codex auth models doctor completions
+set -l subcmds claude codex auth models usage doctor completions
 complete -c ccmd -f -n "not __fish_seen_subcommand_from $subcmds" -a claude -d "Launch Claude Code"
 complete -c ccmd -f -n "not __fish_seen_subcommand_from $subcmds" -a codex -d "Launch Codex CLI (alias: cxmd)"
 complete -c ccmd -f -n "not __fish_seen_subcommand_from $subcmds" -a auth -d "Manage Command Code token"
 complete -c ccmd -f -n "not __fish_seen_subcommand_from $subcmds" -a models -d "List available models"
+complete -c ccmd -f -n "not __fish_seen_subcommand_from $subcmds" -a usage -d "Show plan limits, credits left and recent spending"
 complete -c ccmd -f -n "not __fish_seen_subcommand_from $subcmds" -a doctor -d "Diagnose setup and connectivity"
 complete -c ccmd -f -n "not __fish_seen_subcommand_from $subcmds" -a completions -d "Print shell completions"
 
-set -l non_claude_subcmds codex auth models doctor completions
+set -l non_claude_subcmds codex auth models usage doctor completions
 complete -c ccmd -f -n "__fish_seen_subcommand_from auth; and not __fish_seen_subcommand_from set import status clear help" -a "set import status clear help"
 complete -c ccmd -f -n "__fish_seen_subcommand_from auth; and __fish_seen_subcommand_from set" -l open -d "Open Command Code Studio"
-complete -c ccmd -f -n "__fish_seen_subcommand_from models" -l claude -d "Show /messages models"
-complete -c ccmd -f -n "__fish_seen_subcommand_from models" -l codex -d "Show /responses models"
+complete -c ccmd -f -n "__fish_seen_subcommand_from models" -l claude -d "Show models for Claude Code"
+complete -c ccmd -f -n "__fish_seen_subcommand_from models" -l codex -d "Show models for Codex"
 complete -c ccmd -f -n "__fish_seen_subcommand_from models" -l all -d "Show all models"
-complete -c ccmd -f -n "__fish_seen_subcommand_from models" -l json -d "Output JSON"
+complete -c ccmd -f -n "__fish_seen_subcommand_from models usage" -l json -d "Output JSON"
 complete -c ccmd -f -n "__fish_seen_subcommand_from doctor" -l claude -d "Check Claude Code"
 complete -c ccmd -f -n "__fish_seen_subcommand_from doctor" -l codex -d "Check Codex CLI"
 complete -c ccmd -f -n "__fish_seen_subcommand_from doctor" -l offline -d "Skip provider check"
@@ -4545,18 +4702,19 @@ complete -c ccmd -f -n "not __fish_seen_subcommand_from $non_claude_subcmds" -l 
 complete -c ccmd -f -s V -l version -d "Show version"
 complete -c ccmd -f -s h -l help -d "Show help"
 
-set -l cxmd_subcmds auth models doctor completions
+set -l cxmd_subcmds auth models usage doctor completions
 complete -c cxmd -f -n "not __fish_seen_subcommand_from $cxmd_subcmds" -a auth -d "Manage Command Code token"
-complete -c cxmd -f -n "not __fish_seen_subcommand_from $cxmd_subcmds" -a models -d "List /responses models (default)"
+complete -c cxmd -f -n "not __fish_seen_subcommand_from $cxmd_subcmds" -a models -d "List available models"
+complete -c cxmd -f -n "not __fish_seen_subcommand_from $cxmd_subcmds" -a usage -d "Show plan limits, credits left and recent spending"
 complete -c cxmd -f -n "not __fish_seen_subcommand_from $cxmd_subcmds" -a doctor -d "Diagnose Codex CLI setup (default)"
 complete -c cxmd -f -n "not __fish_seen_subcommand_from $cxmd_subcmds" -a completions -d "Print shell completions"
 
 complete -c cxmd -f -n "__fish_seen_subcommand_from auth; and not __fish_seen_subcommand_from set import status clear help" -a "set import status clear help"
 complete -c cxmd -f -n "__fish_seen_subcommand_from auth; and __fish_seen_subcommand_from set" -l open -d "Open Command Code Studio"
-complete -c cxmd -f -n "__fish_seen_subcommand_from models" -l codex -d "Show /responses models"
-complete -c cxmd -f -n "__fish_seen_subcommand_from models" -l claude -d "Show /messages models"
+complete -c cxmd -f -n "__fish_seen_subcommand_from models" -l codex -d "Show models for Codex"
+complete -c cxmd -f -n "__fish_seen_subcommand_from models" -l claude -d "Show models for Claude Code"
 complete -c cxmd -f -n "__fish_seen_subcommand_from models" -l all -d "Show all models"
-complete -c cxmd -f -n "__fish_seen_subcommand_from models" -l json -d "Output JSON"
+complete -c cxmd -f -n "__fish_seen_subcommand_from models usage" -l json -d "Output JSON"
 complete -c cxmd -f -n "__fish_seen_subcommand_from doctor" -l codex -d "Check Codex CLI"
 complete -c cxmd -f -n "__fish_seen_subcommand_from doctor" -l claude -d "Check Claude Code"
 complete -c cxmd -f -n "__fish_seen_subcommand_from doctor" -l offline -d "Skip provider check"
@@ -4602,6 +4760,7 @@ Register-ArgumentCompleter -Native -CommandName ccmd -ScriptBlock {
             switch ($sub) {
                 'auth' { if ($sub2 -eq 'set') { @('--open', '--help', '-h') } else { @('set', 'import', 'status', 'clear', 'help', '--help', '-h') } }
                 'models' { @('--claude', '--codex', '--all', '--json', '--help', '-h') }
+                'usage' { @('--json', '--help', '-h') }
                 'doctor' { @('--claude', '--codex', '--offline', '--json', '--help', '-h') }
                 'completions' { @('bash', 'zsh', 'fish', 'powershell', 'pwsh', '--help', '-h') }
                 'claude' {
@@ -4620,7 +4779,7 @@ Register-ArgumentCompleter -Native -CommandName ccmd -ScriptBlock {
                 }
                 default {
                     @(
-                        'claude', 'codex', 'auth', 'models', 'doctor', 'completions',
+                        'claude', 'codex', 'auth', 'models', 'usage', 'doctor', 'completions',
                         '--model', '--haiku', '--subagent', '--pin-tiers',
                         '--context-window', '--effort', '--reasoning-effort',
                         '--zdr', '--dry-run', '--version', '-V', '--help', '-h', '--'
@@ -4659,11 +4818,12 @@ Register-ArgumentCompleter -Native -CommandName cxmd -ScriptBlock {
             switch ($sub) {
                 'auth' { if ($sub2 -eq 'set') { @('--open', '--help', '-h') } else { @('set', 'import', 'status', 'clear', 'help', '--help', '-h') } }
                 'models' { @('--codex', '--claude', '--all', '--json', '--help', '-h') }
+                'usage' { @('--json', '--help', '-h') }
                 'doctor' { @('--codex', '--claude', '--offline', '--json', '--help', '-h') }
                 'completions' { @('bash', 'zsh', 'fish', 'powershell', 'pwsh', '--help', '-h') }
                 default {
                     @(
-                        'auth', 'models', 'doctor', 'completions',
+                        'auth', 'models', 'usage', 'doctor', 'completions',
                         '--model', '--subagent', '--review-model', '--pin-tiers',
                         '--context-window', '--effort', '--reasoning-effort',
                         '--zdr', '--dry-run', '--version', '-V', '--help', '-h', '--'
@@ -4690,17 +4850,1692 @@ function runCompletionsCommand(options) {
   return 0;
 }
 
-// src/doctor.ts
-import { spawnSync as spawnSync4 } from "node:child_process";
+// src/credits.ts
+import process6 from "node:process";
+
+// src/plan.ts
 import { createHash } from "node:crypto";
 import fs5 from "node:fs";
-import os5 from "node:os";
 import path5 from "node:path";
-import process6 from "node:process";
+var PLANS = [
+  { id: "individual-go", name: "Go", hasApiAccess: false },
+  { id: "individual-go-v1", name: "Go", hasApiAccess: false },
+  { id: "individual-goat", name: "GOAT" },
+  { id: "individual-pro", name: "Pro" },
+  { id: "individual-pro-v1", name: "Pro" },
+  { id: "individual-provider", name: "Provider" },
+  { id: "individual-max", name: "Max" },
+  { id: "individual-ultra", name: "Ultra" },
+  { id: "teams-pro", name: "Teams Pro" }
+];
+var ACTIVE_STATUSES = new Set(["active", "trialing", "past_due"]);
+function accountApiRoot(baseUrl) {
+  const parsed = new URL(baseUrl);
+  const match = /^(.*)\/provider(?:\/v1)?\/*$/.exec(parsed.pathname);
+  return match ? `${parsed.origin}${match[1]}` : null;
+}
+function asRecord(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value : {};
+}
+function payloadOf(result) {
+  return result.kind === "ok" ? result.payload : null;
+}
+function describeFailure(result) {
+  if (result.kind === "ok") {
+    return null;
+  }
+  if (result.kind !== "http") {
+    return result.message;
+  }
+  return result.status === 429 ? "asked too often (HTTP 429); try again in a minute" : `HTTP ${result.status}`;
+}
+function openAccount(options) {
+  const urlCheck = validateBaseUrl(options.baseUrl, options.env, options.platform);
+  const root = urlCheck.ok ? accountApiRoot(urlCheck.url) : null;
+  if (root === null) {
+    return null;
+  }
+  const deadline = Date.now() + options.timeoutMs;
+  return {
+    root: `${root}/v1`,
+    get: (url, params = {}) => {
+      const query = Object.entries(params).map(([k, v]) => `${k}=${encodeURIComponent(v)}`);
+      return fetchJson({
+        url: query.length > 0 ? `${url}?${query.join("&")}` : url,
+        headers: { Accept: "application/json", Authorization: `Bearer ${options.token}` },
+        timeoutMs: Math.max(1, deadline - Date.now()),
+        fetchFn: options.fetchFn,
+        signal: options.signal
+      });
+    }
+  };
+}
+async function loadFigures({ root, get }, load) {
+  const [who, personal] = await Promise.all([get(`${root}/whoami`), load({})]);
+  const { id } = asRecord(asRecord(payloadOf(who)).org);
+  return typeof id === "string" ? { who, orgId: id, figures: await load({ orgId: id }) } : { who, orgId: null, figures: personal };
+}
+function readSubscription(payload) {
+  const { planId, status, currentPeriodEnd } = asRecord(asRecord(payload).data);
+  const isActive = ACTIVE_STATUSES.has(String(status)) && typeof planId === "string";
+  const periodEnd = Date.parse(String(currentPeriodEnd));
+  return {
+    planId: isActive ? planId : null,
+    rank: isActive ? PLANS.findIndex((p) => p.id === planId) : -1,
+    periodEnd: isActive && Number.isFinite(periodEnd) ? periodEnd : null
+  };
+}
+function readNumber(value) {
+  return typeof value === "number" && Number.isFinite(value) ? value : null;
+}
+function readCredits(payload) {
+  const { credits, windowLimits } = asRecord(payload);
+  const { monthlyCredits, purchasedCredits, freeCredits } = asRecord(credits);
+  const limits = asRecord(windowLimits);
+  const readWindow = (raw) => {
+    const window = asRecord(raw);
+    const used = readNumber(window.used);
+    const cap = readNumber(window.cap);
+    return limits.limited === false || used === null || cap === null || cap <= 0 ? null : { used, cap, resetAt: readNumber(window.resetAt) || null };
+  };
+  const monthly = readNumber(monthlyCredits);
+  return {
+    fiveHour: readWindow(limits.fiveHour),
+    weekly: readWindow(limits.weekly),
+    monthly: monthly === null ? null : Math.max(0, monthly),
+    extra: Math.max(0, Number(purchasedCredits) || 0) + Math.max(0, Number(freeCredits) || 0)
+  };
+}
+function readPrice(pricing) {
+  const { inputCost, outputCost, contextTiers } = asRecord(pricing);
+  const input = readNumber(inputCost);
+  const output = readNumber(outputCost);
+  return input === null || output === null ? null : { input, output, isTiered: Array.isArray(contextTiers) && contextTiers.length > 1 };
+}
+function readCatalog(payload) {
+  const data = asRecord(payload).data;
+  return (Array.isArray(data) ? data : []).map((raw) => {
+    const { id, aliases, minimumPlan, reasoningEfforts, inputModalities, pricing } = asRecord(raw);
+    return {
+      names: [id, ...Array.isArray(aliases) ? aliases : []].filter((name) => typeof name === "string").map((name) => name.toLowerCase()),
+      minimumPlan,
+      traits: {
+        efforts: Array.isArray(reasoningEfforts) ? reasoningEfforts : [],
+        seesImages: !Array.isArray(inputModalities) || inputModalities.includes("image")
+      },
+      price: readPrice(pricing)
+    };
+  });
+}
+function lockedModels(catalog, planRank) {
+  const locked = new Map;
+  for (const { names, minimumPlan } of catalog) {
+    const needed = PLANS.findIndex((p) => p.id === minimumPlan);
+    for (const name of needed > planRank ? names : []) {
+      locked.set(name, PLANS[needed].name);
+    }
+  }
+  return locked;
+}
+async function lookupPlan(options) {
+  const account = openAccount(options);
+  if (account === null) {
+    return {
+      kind: "unknown",
+      message: "not a Command Code base URL",
+      traits: new Map,
+      prices: new Map
+    };
+  }
+  const { root, get } = account;
+  const [catalogResult, { who, orgId, figures }] = await Promise.all([
+    get(buildModelsUrl(options.baseUrl), { view: "client" }),
+    loadFigures(account, (org) => Promise.all([
+      get(`${root}/billing/subscriptions`, org),
+      get(`${root}/billing/credits`, org)
+    ]))
+  ]);
+  const [subscription, balance] = figures;
+  const catalog = readCatalog(payloadOf(catalogResult));
+  const known = {
+    traits: new Map(catalog.flatMap((entry) => entry.names.map((n) => [n, entry.traits]))),
+    prices: new Map(catalog.flatMap(({ names, price }) => price === null ? [] : names.map((name) => [name, price])))
+  };
+  if (who.kind === "http" && who.status === 401) {
+    return { kind: "token-rejected", ...known };
+  }
+  const failure = describeFailure(who) ?? describeFailure(catalogResult);
+  const billingFailure = describeFailure(subscription) ?? describeFailure(balance);
+  const credits = readCredits(payloadOf(balance));
+  const facts = billingFailure === null ? {
+    planId: readSubscription(payloadOf(subscription)).planId,
+    hasExtraCredits: credits.extra > 0
+  } : options.lastKnown;
+  if (failure !== null || !facts) {
+    return { kind: "unknown", message: failure ?? billingFailure ?? "", ...known };
+  }
+  const rank = PLANS.findIndex((p) => p.id === facts.planId);
+  const plan = PLANS[rank];
+  return {
+    kind: "ok",
+    ...known,
+    facts,
+    credits,
+    orgId,
+    plan: {
+      name: plan?.name ?? null,
+      hasApiAccess: plan?.hasApiAccess ?? true,
+      locked: plan === undefined || facts.hasExtraCredits ? new Map : lockedModels(catalog, rank)
+    }
+  };
+}
+async function lookupPlanOrLast(options) {
+  const dir = resolveStateDir(options.env, options.platform);
+  const file = dir && path5.join(dir, "plan.json");
+  const account = createHash("sha256").update(options.token).digest("hex").slice(0, 16);
+  const saved = file ? readClaudeSettings(file) : null;
+  const lastKnown = saved?.account === account ? {
+    planId: typeof saved.planId === "string" ? saved.planId : null,
+    hasExtraCredits: saved.hasExtraCredits === true
+  } : null;
+  const lookup = await lookupPlan({ ...options, lastKnown });
+  if (dir && file && lookup.kind === "ok" && lookup.facts !== lastKnown) {
+    try {
+      fs5.mkdirSync(dir, { recursive: true });
+      fs5.writeFileSync(file, `${JSON.stringify({ account, ...lookup.facts }, null, 2)}
+`);
+    } catch {}
+  }
+  return lookup;
+}
+async function fetchCredits(options) {
+  const account = openAccount(options);
+  const org = options.orgId === null ? {} : { orgId: options.orgId };
+  const result = await account?.get(`${account.root}/billing/credits`, org);
+  return result?.kind === "ok" ? readCredits(result.payload) : null;
+}
+async function lookupUsage(options) {
+  const account = openAccount(options);
+  if (account === null) {
+    return { kind: "unknown", message: "only Command Code's own API reports usage" };
+  }
+  const { root, get } = account;
+  const since = options.since.toISOString();
+  const { who, figures } = await loadFigures(account, (org) => Promise.all([
+    get(`${root}/billing/credits`, org),
+    get(`${root}/billing/subscriptions`, org),
+    get(`${root}/usage/summary`, { ...org, since })
+  ]));
+  const [balance, subscription, summary] = figures;
+  if (who.kind === "http" && who.status === 401) {
+    return { kind: "token-rejected" };
+  }
+  const problem = describeFailure(who) ?? describeFailure(balance);
+  if (problem !== null) {
+    return { kind: "unknown", message: problem };
+  }
+  const credits = readCredits(payloadOf(balance));
+  const { fiveHour, weekly, monthly, extra } = credits;
+  if (fiveHour === null && weekly === null && monthly === null && extra === 0) {
+    return { kind: "unknown", message: "the answer has no credits in it" };
+  }
+  const { planId, rank, periodEnd } = readSubscription(payloadOf(subscription));
+  const { totalCost, totalCount, totalTokensIn, totalTokensOut } = asRecord(payloadOf(summary));
+  const cost = readNumber(totalCost);
+  return {
+    kind: "ok",
+    plan: PLANS[rank]?.name ?? planId,
+    periodEnd,
+    credits,
+    spending: cost === null ? null : {
+      cost,
+      requests: readNumber(totalCount),
+      tokensIn: readNumber(totalTokensIn),
+      tokensOut: readNumber(totalTokensOut)
+    },
+    problems: {
+      plan: describeFailure(subscription),
+      spending: cost === null ? describeFailure(summary) ?? "the answer has no total in it" : null
+    }
+  };
+}
+function catalogKey(modelId) {
+  return modelId.trim().toLowerCase().replace(/\[1m\]$/, "");
+}
+function priceOf(lookup, modelId) {
+  return lookup.prices.get(catalogKey(modelId)) ?? null;
+}
+function planNeededFor(plan, modelId) {
+  return plan?.locked.get(catalogKey(modelId)) ?? null;
+}
+var FAMILY_VARS = {
+  opus: "ANTHROPIC_DEFAULT_OPUS_MODEL",
+  fable: "ANTHROPIC_DEFAULT_FABLE_MODEL",
+  sonnet: "ANTHROPIC_DEFAULT_SONNET_MODEL",
+  haiku: "ANTHROPIC_DEFAULT_HAIKU_MODEL"
+};
+function refusalNotice(plan, model, needed, best) {
+  return `${model} needs the ${needed} plan or extra credits, so Command Code will refuse it. Your ${plan.name} plan includes ${best}, for example.`;
+}
+function describeUnavailable(plan, offered, model) {
+  if (planNeededFor(plan, model) !== null) {
+    return `your ${plan.name} plan doesn't include`;
+  }
+  const id = model.toLowerCase().replace(/\[1m\]$/, "");
+  const isOffered = offered.some((o) => o.toLowerCase() === id || o.toLowerCase().startsWith(`${id}-20`));
+  return isOffered ? null : "Command Code doesn't offer";
+}
+function chooseClaudeModels(options) {
+  const { plan, requested, saved } = options;
+  const offered = filterModels(options.models, "claude");
+  const included = offered.filter((m) => planNeededFor(plan, m.id) === null);
+  const families = resolveClaudeFamilies(included);
+  if (families === null) {
+    return { model: null, env: {}, notice: null };
+  }
+  const best = families.opus;
+  const env = included.length === offered.length ? {} : Object.fromEntries(Object.entries(FAMILY_VARS).map(([f, name]) => [name, families[f]]));
+  const model = requested ?? saved?.model ?? null;
+  if (model === null || model === "default") {
+    return { model: null, env, notice: null };
+  }
+  const family = claudeAliasFamily(model);
+  if (family !== null) {
+    const runs = families[family];
+    const isSubstitute = plan !== null && !runs.toLowerCase().includes(`claude-${family}-`);
+    const label = family[0].toUpperCase() + family.slice(1);
+    return {
+      model: null,
+      env,
+      notice: isSubstitute && Object.keys(env).length > 0 ? `your ${plan.name} plan doesn't include ${label}, so \`${model}\` runs ${runs}.` : null
+    };
+  }
+  if (requested !== null) {
+    const needed = planNeededFor(plan, requested);
+    return { model: null, env, notice: needed && refusalNotice(plan, requested, needed, best) };
+  }
+  const problem = describeUnavailable(plan, offered.map((m) => m.id), model);
+  return problem === null ? { model: null, env, notice: null } : { model: best, env, notice: `${problem} ${model} from ${saved.origin}; using ${best}.` };
+}
+function chooseCodexModel(options) {
+  const { plan, ranked, requested, saved } = options;
+  const best = ranked.find((id) => planNeededFor(plan, id) === null);
+  const current = requested ?? saved?.model ?? options.codexDefault;
+  if (best === undefined || current === null) {
+    return { model: null, notice: null };
+  }
+  if (requested !== null) {
+    const needed = planNeededFor(plan, requested);
+    return { model: null, notice: needed && refusalNotice(plan, requested, needed, best) };
+  }
+  const problem = describeUnavailable(plan, ranked, current);
+  if (problem === null) {
+    return { model: null, notice: null };
+  }
+  const origin = saved ? `${saved.model} from ${saved.origin}` : `Codex's default, ${current}`;
+  return { model: best, notice: `${problem} ${origin}; using ${best}.` };
+}
+
+// src/credits.ts
+var DAY_MS = 24 * 60 * 60 * 1000;
+function formatDollars(amount) {
+  return `$${amount.toFixed(2)}`;
+}
+function percentUsed({ used, cap }) {
+  return Math.min(100, Math.round(used / cap * 100));
+}
+function formatResetTime(at, now) {
+  const date = new Date(at);
+  const time = date.toLocaleTimeString(undefined, { hour: "numeric", minute: "2-digit" }).replace(/\u202f/g, " ");
+  return date.toDateString() === new Date(now).toDateString() ? time : `${date.toLocaleDateString(undefined, { weekday: "short" })} ${time}`;
+}
+function formatUsageCommandHelp(program = "ccmd") {
+  return `Usage: ${program} usage [options]
+
+Show your Command Code plan, how much of its 5-hour and weekly limits is used,
+the credits left, and what you spent over the last 24 hours. Amounts are in
+dollars, the way your plan counts them. It takes Command Code some minutes to
+count a request.
+
+Options:
+  --json       Output JSON.
+  -h, --help   Show this help message and exit.
+`;
+}
+function describeWindow(window, now) {
+  if (window === null) {
+    return "none reported";
+  }
+  const { used, cap, resetAt } = window;
+  const resets = resetAt !== null && resetAt > now ? `, resets ${formatResetTime(resetAt, now)}` : "";
+  return `${formatDollars(used)} of ${formatDollars(cap)} used (${percentUsed(window)}%)${resets}`;
+}
+function describeSpending(spending) {
+  if (spending === null) {
+    return "unavailable";
+  }
+  const count = (tokens) => tokens === 0 ? "0" : formatContextLength(tokens);
+  const { cost, requests, tokensIn, tokensOut } = spending;
+  return [
+    formatDollars(cost),
+    ...requests === null ? [] : [`for ${requests} request${requests === 1 ? "" : "s"}`],
+    ...tokensIn === null || tokensOut === null ? [] : [`(${count(tokensIn)} tokens in, ${count(tokensOut)} out)`]
+  ].join(" ");
+}
+async function runUsageCommand(options) {
+  const { program, now = Date.now() } = options;
+  const stdout = options.stdout ?? ((t) => process6.stdout.write(t));
+  const stderr = options.stderr ?? ((t) => process6.stderr.write(t));
+  const urlCheck = validateBaseUrl(options.baseUrl, options.env, options.platform);
+  if (!urlCheck.ok) {
+    stderr(`${program}: ${stripControlChars(urlCheck.message)}
+`);
+    return 1;
+  }
+  const usage = await lookupUsage({
+    ...options,
+    timeoutMs: 15000,
+    since: new Date(now - DAY_MS)
+  });
+  if (usage.kind !== "ok") {
+    stderr(usage.kind === "token-rejected" ? `${program}: Command Code rejected your token; replace it with \`${program} auth set --open\` or \`cmd login\`.
+` : `${program}: could not load your usage: ${stripControlChars(usage.message)}
+`);
+    return 1;
+  }
+  const { plan, credits, periodEnd, spending, problems } = usage;
+  for (const [what, problem] of [["your plan", problems.plan], ["your spending", problems.spending]]) {
+    if (problem) {
+      stderr(`${program}: warning: could not load ${what}: ${stripControlChars(problem)}
+`);
+    }
+  }
+  if (options.json) {
+    const toJson = (window) => window && {
+      used: window.used,
+      limit: window.cap,
+      percentUsed: percentUsed(window),
+      resetsAt: window.resetAt && new Date(window.resetAt).toISOString()
+    };
+    const report = {
+      plan,
+      fiveHour: toJson(credits.fiveHour),
+      weekly: toJson(credits.weekly),
+      monthlyCreditsLeft: credits.monthly,
+      monthlyCreditsUntil: periodEnd && new Date(periodEnd).toISOString(),
+      extraCredits: credits.extra,
+      last24Hours: spending
+    };
+    stdout(`${JSON.stringify(report, null, 2)}
+`);
+    return 0;
+  }
+  const until = periodEnd === null ? "" : ` until ${new Date(periodEnd).toLocaleDateString(undefined, { month: "short", day: "numeric" })}`;
+  const rows = [
+    ["Plan", problems.plan ? "unavailable" : stripControlChars(plan ?? "none (pay as you go)")],
+    ["5-hour window", describeWindow(credits.fiveHour, now)],
+    ["Weekly window", describeWindow(credits.weekly, now)],
+    [
+      "Monthly credits",
+      credits.monthly === null ? "not reported" : `${formatDollars(credits.monthly)} left${until}`
+    ],
+    ...credits.extra > 0 ? [["Extra credits", formatDollars(credits.extra)]] : [],
+    ["Last 24 hours", describeSpending(spending)]
+  ];
+  stdout(rows.map(([label, value]) => `${label.padEnd(17)}${value}
+`).join(""));
+  return 0;
+}
+var HIGH_PERCENT = 80;
+var STAND_OUT = "\x1B[1;31m";
+var RESET_STYLE = "\x1B[0m";
+function formatStatusLine(options) {
+  const { credits, now } = options;
+  const describe = (label, window) => {
+    if (window === null || window.resetAt !== null && window.resetAt <= now) {
+      return [];
+    }
+    const percent = percentUsed(window);
+    const text = `${label} ${percent}%`;
+    if (percent < HIGH_PERCENT) {
+      return [text];
+    }
+    const resets = window.resetAt === null ? "" : `, resets ${formatResetTime(window.resetAt, now)}`;
+    return [`${STAND_OUT}${text}${resets}${RESET_STYLE}`];
+  };
+  const left = (credits.monthly ?? 0) + credits.extra;
+  const figures = [
+    ...describe("5h", credits.fiveHour),
+    ...describe("week", credits.weekly),
+    ...credits.monthly === null && credits.extra === 0 ? [] : [`${formatDollars(left)} left`]
+  ];
+  return figures.length === 0 ? "" : [options.plan, ...figures, options.model].filter((part) => part !== null).join(" · ");
+}
+function readModelName(session) {
+  const model = parseClaudeSettings(session)?.model;
+  const name = model?.display_name;
+  return typeof name === "string" ? stripControlChars(name).trim() || null : null;
+}
+var STATUS_URL_ENV = "CCMD_STATUS_URL";
+var CLAUDE_STATUS_LINE = {
+  type: "command",
+  command: `curl -qsf -m 2 --noproxy '*' --data-binary @- "$${STATUS_URL_ENV}"`,
+  refreshInterval: 30
+};
+function isStatusLineDisabled(env = process6.env, platform = process6.platform) {
+  return platform === "win32" || /^(1|true|yes)$/i.test(getEnvValue(env, "CCMD_NO_STATUS_LINE", platform)?.trim() ?? "");
+}
+var REFRESH_MS = 2 * 60000;
+var COUNTING_MS = 10 * 60000;
+function createStatusLine(options) {
+  const now = options.now ?? Date.now;
+  let credits = options.credits;
+  let loadedAt = now();
+  let checkedAt = loadedAt;
+  let usedAt = Number.NEGATIVE_INFINITY;
+  let refresh = null;
+  const refreshIfDue = async () => {
+    const isDue = now() - checkedAt >= REFRESH_MS && usedAt > checkedAt - COUNTING_MS;
+    if (!isDue || refresh !== null) {
+      return;
+    }
+    refresh = new AbortController;
+    const latest = await options.fetchCredits(refresh.signal).catch(() => null);
+    refresh = null;
+    checkedAt = now();
+    if (latest !== null || checkedAt - loadedAt > COUNTING_MS) {
+      credits = latest;
+      loadedAt = checkedAt;
+    }
+  };
+  return {
+    render: (session) => {
+      refreshIfDue();
+      return credits === null ? "" : formatStatusLine({
+        plan: options.plan,
+        credits,
+        model: readModelName(session),
+        now: now()
+      });
+    },
+    noteUse: () => {
+      usedAt = now();
+    },
+    close: () => refresh?.abort()
+  };
+}
+
+// src/doctor.ts
+import { spawnSync as spawnSync4 } from "node:child_process";
+import { createHash as createHash4 } from "node:crypto";
+import os4 from "node:os";
+import path6 from "node:path";
+import process7 from "node:process";
+
+// src/relay.ts
+import { createHash as createHash3, randomBytes, timingSafeEqual } from "node:crypto";
+import { createServer } from "node:http";
+import { Readable } from "node:stream";
+import { pipeline } from "node:stream/promises";
+import { setTimeout as sleep } from "node:timers/promises";
+
+// src/responses.ts
+import { createHash as createHash2 } from "node:crypto";
+
+// src/translate.ts
+class UnsupportedRequestError extends Error {
+}
+var TRANSLATED_SIGNATURE = "ccmd:";
+var REASONING_FIELDS = ["reasoning_content", "reasoning"];
+var KNOWN_THINKING_DISPLAYS = ["summarized", "omitted"];
+function toBlocks(content) {
+  if (typeof content === "string") {
+    return content.length > 0 ? [{ type: "text", text: content }] : [];
+  }
+  return Array.isArray(content) ? content : [];
+}
+function joinText(content, separator = `
+
+`) {
+  return toBlocks(content).map((block) => block.type === "text" ? String(block.text ?? "") : "").filter((text) => text.length > 0).join(separator);
+}
+function isTranslatedThinking(block) {
+  return block.type === "thinking" && String(block.signature ?? "").startsWith(TRANSLATED_SIGNATURE);
+}
+function adaptRequest(request) {
+  const loadedTools = new Set;
+  const resolveReferences = (block) => {
+    if (block.type !== "tool_result" || !Array.isArray(block.content)) {
+      return block;
+    }
+    const content = block.content.map((part) => {
+      if (part.type !== "tool_reference") {
+        return part;
+      }
+      loadedTools.add(String(part.tool_name));
+      return { type: "text", text: `Loaded ${String(part.tool_name)}. Call it directly.` };
+    });
+    return { ...block, content };
+  };
+  const toReminder = (block) => block.type === "text" ? { ...block, text: `<system-reminder>
+${String(block.text ?? "")}
+</system-reminder>` } : block;
+  let effort = request.output_config?.effort;
+  const messages = [];
+  for (const message of request.messages) {
+    if (message.role === "assistant") {
+      messages.push(message);
+      continue;
+    }
+    if (message.role === "system") {
+      effort = message.output_config?.effort ?? effort;
+    }
+    const blocks = toBlocks(message.content).map(message.role === "system" ? toReminder : resolveReferences);
+    const previous = messages.at(-1);
+    const merged = previous?.role === "user" ? [...toBlocks(previous.content), ...blocks] : blocks;
+    if (previous?.role === "user") {
+      messages.pop();
+    }
+    if (merged.length > 0) {
+      const isResult = (block) => block.type === "tool_result";
+      messages.push({
+        role: "user",
+        content: [...merged.filter(isResult), ...merged.filter((block) => !isResult(block))]
+      });
+    }
+  }
+  const adapted = { ...request, messages };
+  if (effort !== undefined) {
+    adapted.output_config = { ...request.output_config, effort };
+  }
+  const { display, ...thinking } = request.thinking ?? {};
+  if (display !== undefined && !KNOWN_THINKING_DISPLAYS.includes(display)) {
+    adapted.thinking = thinking;
+  }
+  if (request.tools !== undefined) {
+    adapted.tools = request.tools.filter((tool) => !tool.defer_loading || loadedTools.has(tool.name)).map(({ defer_loading: _, ...tool }) => tool);
+  }
+  return adapted;
+}
+function dropBlocks(request, isDropped) {
+  const messages = request.messages.map((message) => message.role === "assistant" && Array.isArray(message.content) ? { ...message, content: message.content.filter((block) => !isDropped(block)) } : message).filter((message) => message.role !== "assistant" || toBlocks(message.content).length > 0);
+  return { ...request, messages };
+}
+function dropTranslatedThinking(request) {
+  return dropBlocks(request, isTranslatedThinking);
+}
+var EFFORT_ORDER = ["low", "medium", "high", "xhigh", "max"];
+function chooseEffort(request, supported) {
+  const levels = EFFORT_ORDER.filter((level) => supported.includes(level));
+  if (request.thinking?.type === "disabled") {
+    return supported.includes("off") ? "off" : levels[0];
+  }
+  const wanted = EFFORT_ORDER.indexOf(request.output_config?.effort ?? "");
+  if (wanted === -1) {
+    return;
+  }
+  return levels.filter((level) => EFFORT_ORDER.indexOf(level) <= wanted).at(-1) ?? levels[0];
+}
+function toChatContent(blocks, seesImages) {
+  const parts = [];
+  for (const block of blocks) {
+    const source = block.source ?? {};
+    if (block.type === "text") {
+      parts.push({ type: "text", text: String(block.text ?? "") });
+    } else if (block.type === "image" && seesImages) {
+      const url = source.type === "url" ? String(source.url) : `data:${String(source.media_type)};base64,${String(source.data)}`;
+      parts.push({ type: "image_url", image_url: { url } });
+    } else if (block.type === "image") {
+      parts.push({ type: "text", text: "[image omitted: this model cannot see images]" });
+    } else if (block.type === "document") {
+      const text = source.type === "text" ? String(source.data) : "[document omitted: this model only takes text and images]";
+      parts.push({ type: "text", text });
+    }
+  }
+  if (parts.length === 0) {
+    return null;
+  }
+  return parts.every((part) => part.type === "text") ? parts.map((part) => part.text).join(`
+
+`) : parts;
+}
+function toChatMessages(request, traits) {
+  const messages = [];
+  const system = joinText(request.system);
+  if (system.length > 0) {
+    messages.push({ role: "system", content: system });
+  }
+  for (const message of request.messages) {
+    const blocks = toBlocks(message.content);
+    if (message.role === "assistant") {
+      const text = joinText(blocks, "");
+      const calls = blocks.filter((block) => block.type === "tool_use").map((block) => ({
+        id: block.id,
+        type: "function",
+        function: { name: block.name, arguments: JSON.stringify(block.input ?? {}) }
+      }));
+      if (text.length === 0 && calls.length === 0) {
+        continue;
+      }
+      const reply = { role: "assistant", content: text.length > 0 ? text : null };
+      if (calls.length > 0) {
+        reply.tool_calls = calls;
+      }
+      for (const block of blocks.filter(isTranslatedThinking)) {
+        const field = String(block.signature).slice(TRANSLATED_SIGNATURE.length);
+        if (REASONING_FIELDS.includes(field)) {
+          reply[field] = `${String(reply[field] ?? "")}${String(block.thinking ?? "")}`;
+        }
+      }
+      messages.push(reply);
+      continue;
+    }
+    const forUser = [];
+    for (const block of blocks) {
+      if (block.type !== "tool_result") {
+        forUser.push(block);
+        continue;
+      }
+      const content = toBlocks(block.content);
+      messages.push({
+        role: "tool",
+        tool_call_id: block.tool_use_id,
+        content: joinText(content) || "(no text output)"
+      });
+      forUser.push(...content.filter((part) => part.type !== "text"));
+    }
+    const content = toChatContent(forUser, traits.seesImages);
+    if (content !== null) {
+      messages.push({ role: "user", content });
+    }
+  }
+  return messages;
+}
+function toChatRequest(request, traits) {
+  const tools = (request.tools ?? []).filter((tool) => tool.input_schema !== undefined);
+  if (tools.length === 0 && request.tools !== undefined && request.tools.length > 0) {
+    throw new UnsupportedRequestError(`${request.model} cannot run the ${request.tools[0].name} server tool; switch to a Claude model for it.`);
+  }
+  const chat = {
+    model: request.model,
+    messages: toChatMessages(request, traits),
+    stream: request.stream === true
+  };
+  if (request.stream === true) {
+    chat.stream_options = { include_usage: true };
+  }
+  if (request.max_tokens !== undefined) {
+    chat.max_tokens = request.max_tokens;
+  }
+  const effort = chooseEffort(request, traits.efforts);
+  if (effort !== undefined) {
+    chat.reasoning_effort = effort;
+  }
+  if (tools.length > 0) {
+    chat.tools = tools.map((tool) => ({
+      type: "function",
+      function: {
+        name: tool.name,
+        description: tool.description,
+        parameters: tool.input_schema
+      }
+    }));
+    const choice = request.tool_choice;
+    if (choice?.type === "any") {
+      chat.tool_choice = "required";
+    } else if (choice?.type === "none") {
+      chat.tool_choice = "none";
+    } else if (choice?.type === "tool") {
+      chat.tool_choice = { type: "function", function: { name: choice.name } };
+    }
+  }
+  const format = request.output_config?.format;
+  if (format?.type === "json_schema") {
+    chat.response_format = {
+      type: "json_schema",
+      json_schema: { name: "output", schema: format.schema, strict: true }
+    };
+  }
+  return chat;
+}
+function asRecord2(value) {
+  return typeof value === "object" && value !== null && !Array.isArray(value) ? value : {};
+}
+function createStreamTranslator(model, send) {
+  let index = -1;
+  let open = null;
+  let reasoningField = "";
+  let finishReason = null;
+  let usage = {};
+  const calls = [];
+  send({
+    type: "message_start",
+    message: {
+      id: `msg_${crypto.randomUUID().replaceAll("-", "")}`,
+      type: "message",
+      role: "assistant",
+      model,
+      content: [],
+      stop_reason: null,
+      stop_sequence: null,
+      usage: { input_tokens: 0, output_tokens: 0 }
+    }
+  });
+  const closeBlock = () => {
+    if (open === "thinking") {
+      const signature = `${TRANSLATED_SIGNATURE}${reasoningField}`;
+      send({ type: "content_block_delta", index, delta: { type: "signature_delta", signature } });
+    }
+    if (open !== null) {
+      send({ type: "content_block_stop", index });
+      open = null;
+    }
+  };
+  const write = (kind, text) => {
+    if (typeof text !== "string" || text.length === 0) {
+      return;
+    }
+    if (open !== kind) {
+      closeBlock();
+      index += 1;
+      open = kind;
+      send({
+        type: "content_block_start",
+        index,
+        content_block: kind === "text" ? { type: "text", text: "" } : { type: "thinking", thinking: "", signature: "" }
+      });
+    }
+    send({
+      type: "content_block_delta",
+      index,
+      delta: kind === "text" ? { type: "text_delta", text } : { type: "thinking_delta", thinking: text }
+    });
+  };
+  return {
+    push(chunk) {
+      const { choices, error, usage: chunkUsage } = asRecord2(chunk);
+      if (error !== undefined && error !== null) {
+        throw new Error(String(asRecord2(error).message ?? error));
+      }
+      if (typeof chunkUsage === "object" && chunkUsage !== null) {
+        usage = chunkUsage;
+      }
+      const choice = asRecord2(Array.isArray(choices) ? choices[0] : undefined);
+      const delta = asRecord2(choice.delta);
+      const field = REASONING_FIELDS.find((name) => typeof delta[name] === "string" && delta[name] !== "");
+      if (field !== undefined) {
+        reasoningField = field;
+        write("thinking", delta[field]);
+      }
+      write("text", delta.content);
+      write("text", delta.refusal);
+      for (const raw of Array.isArray(delta.tool_calls) ? delta.tool_calls : []) {
+        const { index: position, id, function: fn } = asRecord2(raw);
+        const { name, arguments: args } = asRecord2(fn);
+        const at = typeof position === "number" ? position : id ? calls.length : calls.length - 1;
+        const call = calls[Math.max(at, 0)] ??= { id: "", name: "", args: "" };
+        call.id ||= typeof id === "string" ? id : "";
+        call.name ||= typeof name === "string" ? name : "";
+        call.args += typeof args === "string" ? args : args ? JSON.stringify(args) : "";
+      }
+      if (typeof choice.finish_reason === "string") {
+        finishReason = choice.finish_reason;
+      }
+    },
+    end() {
+      if (finishReason === null) {
+        throw new Error(`${model} stopped responding before its reply was complete`);
+      }
+      closeBlock();
+      for (const call of calls.filter(Boolean)) {
+        index += 1;
+        const id = call.id || `call_${crypto.randomUUID()}`;
+        send({
+          type: "content_block_start",
+          index,
+          content_block: { type: "tool_use", id, name: call.name, input: {} }
+        });
+        send({
+          type: "content_block_delta",
+          index,
+          delta: { type: "input_json_delta", partial_json: call.args || "{}" }
+        });
+        send({ type: "content_block_stop", index });
+      }
+      const stopReason = finishReason === "length" ? "max_tokens" : calls.length > 0 ? "tool_use" : finishReason === "content_filter" ? "refusal" : "end_turn";
+      const prompt = Number(usage.prompt_tokens) || 0;
+      const cached = Number(asRecord2(usage.prompt_tokens_details).cached_tokens) || 0;
+      send({
+        type: "message_delta",
+        delta: { stop_reason: stopReason, stop_sequence: null },
+        usage: {
+          input_tokens: Math.max(prompt - cached, 0),
+          cache_creation_input_tokens: 0,
+          cache_read_input_tokens: cached,
+          output_tokens: Number(usage.completion_tokens) || 0
+        }
+      });
+      send({ type: "message_stop" });
+    }
+  };
+}
+function toMessagesResponse(model, response) {
+  const { choices, ...rest } = asRecord2(response);
+  const { message, finish_reason } = asRecord2(Array.isArray(choices) ? choices[0] : undefined);
+  let reply = {};
+  const content = [];
+  const translator = createStreamTranslator(model, (event) => {
+    const { type, delta, content_block: block } = event;
+    if (type === "message_start") {
+      reply = { ...asRecord2(event.message) };
+    } else if (type === "content_block_start") {
+      content.push({ ...block });
+    } else if (type === "content_block_delta") {
+      const current = content.at(-1);
+      if (delta.type === "input_json_delta") {
+        current.input = JSON.parse(String(delta.partial_json));
+      } else {
+        const field = String(delta.type).replace(/_delta$/, "");
+        current[field] = `${String(current[field] ?? "")}${String(delta[field])}`;
+      }
+    } else if (type === "message_delta") {
+      reply = { ...reply, ...delta, usage: event.usage, content };
+    }
+  });
+  translator.push({ ...rest, choices: [{ delta: message, finish_reason }] });
+  translator.end();
+  return reply;
+}
+
+// src/responses.ts
+var MAX_TOOL_NAME_LENGTH = 64;
+var PACKED_THINKING = "ccmd:";
+var EFFORT_ALIASES = { minimal: "low", ultra: "max", persistent: "max" };
+function flattenName(name, namespace) {
+  const flat = namespace && namespace !== "functions" ? `${String(namespace)}__${name}` : name;
+  if (flat.length <= MAX_TOOL_NAME_LENGTH) {
+    return flat;
+  }
+  const hash = createHash2("sha256").update(flat).digest("hex").slice(0, 8);
+  return `${flat.slice(0, MAX_TOOL_NAME_LENGTH - hash.length - 1)}_${hash}`;
+}
+function listNames(tools, namespace) {
+  return tools.flatMap((tool) => tool.type === "namespace" ? listNames(tool.tools, tool.name) : [flattenName(String(tool.name), namespace)]);
+}
+function toFunction(name, tool) {
+  if (tool.type !== "custom") {
+    return { name, description: tool.description, input_schema: tool.parameters };
+  }
+  const { definition, syntax } = asRecord2(tool.format);
+  const grammar = definition ? `
+
+Its input follows this ${String(syntax)} grammar:
+${String(definition)}` : "";
+  return {
+    name,
+    description: `${String(tool.description ?? "")}${grammar}`,
+    input_schema: {
+      type: "object",
+      properties: {
+        input: { type: "string", description: "The raw input, exactly as the tool expects it." }
+      },
+      required: ["input"],
+      additionalProperties: false
+    }
+  };
+}
+function translateTools(request) {
+  const tools = [];
+  const codexTools = new Map;
+  const groups = [];
+  const declare = (tool, namespace) => {
+    const type = tool.type;
+    if (type === "namespace") {
+      const group = String(tool.name);
+      if (group !== "functions" && tool.description) {
+        groups.push(`${group}__*: ${String(tool.description)}`);
+      }
+      tool.tools.forEach((member) => declare(member, group));
+      return;
+    }
+    if (type !== "function" && type !== "custom" && type !== "tool_search") {
+      return;
+    }
+    const name = String(tool.name ?? type);
+    const flat = flattenName(name, namespace);
+    if (!codexTools.has(flat)) {
+      codexTools.set(flat, { type, name, ...namespace ? { namespace } : {} });
+      tools.push(toFunction(flat, tool));
+    }
+  };
+  const inInput = (type) => request.input.flatMap((item) => item.type === type ? item.tools : []);
+  for (const tool of request.tools ?? inInput("additional_tools")) {
+    declare(tool);
+  }
+  if (codexTools.has("tool_search")) {
+    inInput("tool_search_output").forEach((tool) => declare(tool));
+  }
+  return { tools, codexTools, groups };
+}
+function isEncrypted(part) {
+  return part.type === "encrypted_content" && String(part.encrypted_content).startsWith("gAAAA");
+}
+function toBlock(part) {
+  if (typeof part.text === "string") {
+    return { type: "text", text: part.text };
+  }
+  if (part.type === "encrypted_content" && !isEncrypted(part)) {
+    return { type: "text", text: String(part.encrypted_content) };
+  }
+  if (part.type === "input_image" && typeof part.image_url === "string") {
+    const [, media_type, data] = /^data:([^;,]+);base64,(.*)$/s.exec(part.image_url) ?? [];
+    return {
+      type: "image",
+      source: data ? { type: "base64", media_type, data } : { type: "url", url: part.image_url }
+    };
+  }
+  const kind = String(part.type).replace(/^input_/, "").replaceAll("_", " ");
+  return { type: "text", text: `[${kind} omitted: this model cannot read it]` };
+}
+function toBlocks2(content) {
+  const blocks = typeof content === "string" ? [{ type: "text", text: content }] : (Array.isArray(content) ? content : []).map(toBlock);
+  return blocks.filter((block) => block.type !== "text" || String(block.text).trim().length > 0);
+}
+function parseArguments(text) {
+  try {
+    const parsed = JSON.parse(String(text));
+    if (typeof parsed === "object" && parsed !== null && !Array.isArray(parsed)) {
+      return parsed;
+    }
+  } catch {}
+  return text ? { arguments: text } : {};
+}
+function isThinking(block) {
+  return block?.type === "thinking" || block?.type === "redacted_thinking";
+}
+function unpackThinking(item) {
+  const packed = String(item.encrypted_content ?? "");
+  return packed.startsWith(PACKED_THINKING) ? [JSON.parse(packed.slice(PACKED_THINKING.length))] : [];
+}
+function toMessages(request) {
+  const system = toBlocks2(request.instructions);
+  const messages = [];
+  const add = (role, blocks) => {
+    const previous = messages.at(-1);
+    if (role === "assistant" && previous?.role === "assistant") {
+      previous.content.push(...blocks);
+    } else if (blocks.length > 0) {
+      messages.push({ role, content: blocks });
+    }
+  };
+  const toId = (id) => String(id).replace(/[^a-zA-Z0-9_-]/g, "_");
+  const addCall = (item, name, input) => add("assistant", [{ type: "tool_use", id: toId(item.call_id), name, input }]);
+  const addResult = (item, output) => {
+    const blocks = toBlocks2(output);
+    const content = blocks.length > 0 ? blocks : toBlocks2("(no output)");
+    add("user", [{ type: "tool_result", tool_use_id: toId(item.call_id), content }]);
+  };
+  for (const item of request.input) {
+    const name = flattenName(String(item.name), item.namespace);
+    switch (item.type) {
+      case "message":
+        if (item.role === "user" || item.role === "assistant") {
+          add(item.role, toBlocks2(item.content));
+        } else if (messages.length === 0) {
+          system.push(...toBlocks2(item.content));
+        } else {
+          add("system", toBlocks2(item.content));
+        }
+        break;
+      case "agent_message":
+        if (item.content.some(isEncrypted)) {
+          throw new UnsupportedRequestError(`${request.model} cannot read messages from GPT agents, which are encrypted. Give both agents the same model.`);
+        }
+        add("user", [
+          { type: "text", text: `Message from agent ${String(item.author)}:` },
+          ...toBlocks2(item.content)
+        ]);
+        break;
+      case "reasoning":
+        add("assistant", unpackThinking(item));
+        break;
+      case "function_call":
+        addCall(item, name, parseArguments(item.arguments));
+        break;
+      case "custom_tool_call":
+        addCall(item, name, { input: item.input });
+        break;
+      case "tool_search_call":
+        addCall(item, "tool_search", asRecord2(item.arguments));
+        break;
+      case "local_shell_call":
+        addCall(item, "local_shell", item.action);
+        break;
+      case "function_call_output":
+      case "custom_tool_call_output":
+        addResult(item, item.output);
+        break;
+      case "tool_search_output": {
+        const found = listNames(item.tools);
+        addResult(item, found.length > 0 ? `Loaded ${found.join(", ")}. Call them directly.` : "");
+        break;
+      }
+      case "compaction":
+      case "context_compaction":
+        if (item.encrypted_content) {
+          throw new UnsupportedRequestError(`${request.model} cannot continue this conversation: OpenAI compacted it in a form that only GPT models can read. Switch to a GPT model or start a new session.`);
+        }
+        break;
+      case "additional_tools":
+      case "configuration_update":
+      case "web_search_call":
+      case "image_generation_call":
+        break;
+      default:
+        throw new UnsupportedRequestError(`ccmd cannot translate "${String(item.type)}" items from Codex for ${request.model}; a GPT model can take them.`);
+    }
+  }
+  for (const { role, content } of messages) {
+    while (role === "assistant" && isThinking(content.at(-1))) {
+      content.pop();
+    }
+  }
+  const replied = messages.filter(({ content }) => content.length > 0);
+  if (replied.at(-1)?.role === "assistant") {
+    replied.push({ role: "user", content: toBlocks2("Continue from where you left off.") });
+  }
+  return { system, messages: replied };
+}
+function toMessagesRequest(request) {
+  const { tools, codexTools, groups } = translateTools(request);
+  const { system, messages } = toMessages(request);
+  if (groups.length > 0) {
+    system.push({ type: "text", text: `# Tool groups
+
+${groups.join(`
+
+`)}` });
+  }
+  const { effort, summary } = request.reasoning ?? {};
+  const format = request.text?.format;
+  return {
+    codexTools,
+    request: {
+      model: request.model,
+      stream: true,
+      ...system.length > 0 ? { system } : {},
+      messages,
+      ...tools.length > 0 ? { tools } : {},
+      thinking: effort === "none" ? { type: "disabled" } : { type: "adaptive", display: summary ? "summarized" : "omitted" },
+      output_config: {
+        ...effort ? { effort: EFFORT_ALIASES[effort] ?? effort } : {},
+        ...format?.type === "json_schema" ? { format: { type: format.type, schema: format.schema } } : {}
+      }
+    }
+  };
+}
+var MAX_OUTPUT_TOKENS = 128000;
+var MAX_OUTPUT_TOKENS_WITHOUT_EFFORT = 32000;
+function markForCaching(request) {
+  const mark = (content) => content.map((block, i, { length }) => i === length - 1 ? { ...block, cache_control: { type: "ephemeral" } } : block);
+  const ends = request.messages.filter((message) => message.role === "user").slice(-2);
+  return {
+    ...request,
+    ...request.system ? { system: mark(request.system) } : {},
+    messages: request.messages.map((message) => ends.includes(message) ? { ...message, content: mark(message.content) } : message)
+  };
+}
+var REFUSED_CONSTRAINTS = new Set([
+  "minLength",
+  "maxLength",
+  "minimum",
+  "maximum",
+  "exclusiveMinimum",
+  "exclusiveMaximum",
+  "multipleOf",
+  "minItems",
+  "maxItems"
+]);
+function relaxSchema(schema) {
+  if (Array.isArray(schema)) {
+    return schema.map(relaxSchema);
+  }
+  if (typeof schema !== "object" || schema === null) {
+    return schema;
+  }
+  const relaxNamed = (schemas) => Object.fromEntries(Object.entries(asRecord2(schemas)).map(([k, v]) => [k, relaxSchema(v)]));
+  return Object.fromEntries(Object.entries(schema).filter(([keyword]) => !REFUSED_CONSTRAINTS.has(keyword)).map(([keyword, value]) => [
+    keyword,
+    ["properties", "$defs", "definitions"].includes(keyword) ? relaxNamed(value) : relaxSchema(value)
+  ]));
+}
+function toNativeRequest(request, traits) {
+  const { thinking, output_config, ...rest } = dropTranslatedThinking(request);
+  const effort = chooseEffort(request, traits.efforts);
+  const format = output_config?.format;
+  const config = {
+    ...effort ? { effort } : {},
+    ...format ? { format: { ...format, schema: relaxSchema(format.schema) } } : {}
+  };
+  return markForCaching({
+    ...rest,
+    max_tokens: effort ? MAX_OUTPUT_TOKENS : MAX_OUTPUT_TOKENS_WITHOUT_EFFORT,
+    ...effort ? { thinking: { ...thinking, type: "adaptive" } } : {},
+    ...effort || format ? { output_config: config } : {}
+  });
+}
+function dropTranslatedReasoning(request) {
+  const input = request.input.filter((item) => unpackThinking(item).length === 0);
+  return input.length === request.input.length ? request : { ...request, input };
+}
+function newId(prefix) {
+  return `${prefix}_${crypto.randomUUID().replaceAll("-", "")}`;
+}
+function toUsage(usage) {
+  const count = (name) => Number(usage[name]) || 0;
+  const cached_tokens = count("cache_read_input_tokens");
+  const cache_write_tokens = count("cache_creation_input_tokens");
+  const input_tokens = count("input_tokens") + cached_tokens + cache_write_tokens;
+  const output_tokens = count("output_tokens");
+  return {
+    input_tokens,
+    input_tokens_details: { cached_tokens, cache_write_tokens },
+    output_tokens,
+    total_tokens: input_tokens + output_tokens
+  };
+}
+function toCallItem(call, tool, args) {
+  const status = args === null ? "in_progress" : "completed";
+  const { type, name, namespace } = tool;
+  if (type === "tool_search") {
+    const query = parseArguments(args);
+    return { ...call, type: "tool_search_call", execution: "client", status, arguments: query };
+  }
+  const named = { ...call, status, name, ...namespace ? { namespace } : {} };
+  if (type === "function") {
+    return { ...named, type: "function_call", arguments: args ?? "" };
+  }
+  const { input } = parseArguments(args);
+  return { ...named, type: "custom_tool_call", input: typeof input === "string" ? input : args ?? "" };
+}
+var CALL_ID_PREFIXES = { function: "fc", custom: "ctc", tool_search: "tsc" };
+function createResponsesTranslator(model, codexTools, send) {
+  const id = newId("resp");
+  const output = [];
+  let usage = {};
+  let stopReason = null;
+  let block = { type: "" };
+  let item = null;
+  let text = "";
+  const respond = (type, status, fields = {}) => send({ type, response: { id, object: "response", model, status, output, ...fields } });
+  const open = (added) => {
+    item = added;
+    send({ type: "response.output_item.added", output_index: output.length, item });
+  };
+  const sendPart = (type, fields) => send({ type, item_id: item?.id, output_index: output.length, ...fields });
+  const close = (done) => {
+    send({ type: "response.output_item.done", output_index: output.length, item: done });
+    output.push(done);
+    item = null;
+  };
+  const getTool = () => codexTools.get(String(block.name)) ?? { type: "function", name: String(block.name) };
+  const start = () => {
+    text = "";
+    if (block.type === "tool_use") {
+      const tool = getTool();
+      const call = { id: newId(CALL_ID_PREFIXES[tool.type]), call_id: block.id };
+      open(toCallItem(call, tool, null));
+    } else if (isThinking(block)) {
+      open({ id: newId("rs"), type: "reasoning", summary: [] });
+    }
+  };
+  const extend = (delta) => {
+    if (delta.type === "signature_delta") {
+      block.signature = `${String(block.signature ?? "")}${String(delta.signature)}`;
+      return;
+    }
+    const added = String(delta.text ?? delta.thinking ?? delta.partial_json ?? "");
+    if (added.length === 0) {
+      return;
+    }
+    const isFirst = text.length === 0;
+    text += added;
+    if (block.type === "thinking") {
+      if (isFirst) {
+        const part = { type: "summary_text", text: "" };
+        sendPart("response.reasoning_summary_part.added", { summary_index: 0, part });
+      }
+      sendPart("response.reasoning_summary_text.delta", { summary_index: 0, delta: added });
+    } else if (block.type === "text" && item !== null) {
+      sendPart("response.output_text.delta", { content_index: 0, delta: added });
+    } else if (block.type === "text" && text.trim().length > 0) {
+      const role = "assistant";
+      open({ id: newId("msg"), type: "message", role, status: "in_progress", content: [] });
+      sendPart("response.output_text.delta", { content_index: 0, delta: text });
+    } else if (item?.type === "function_call") {
+      sendPart("response.function_call_arguments.delta", { delta: added });
+    }
+  };
+  const stop = () => {
+    if (item === null) {
+      return;
+    }
+    if (block.type === "tool_use") {
+      const args = text || JSON.stringify(block.input ?? {});
+      const done = toCallItem({ id: item.id, call_id: item.call_id }, getTool(), args);
+      if (done.type === "custom_tool_call") {
+        sendPart("response.custom_tool_call_input.delta", { delta: done.input });
+      }
+      close(done);
+    } else if (block.type === "text") {
+      const content = [{ type: "output_text", text, annotations: [] }];
+      close({ ...item, status: "completed", content });
+    } else {
+      const whole = block.type === "thinking" ? { ...block, thinking: text } : block;
+      const encrypted_content = `${PACKED_THINKING}${JSON.stringify(whole)}`;
+      const summary = text.length > 0 ? [{ type: "summary_text", text }] : [];
+      close({ ...item, summary, encrypted_content });
+    }
+  };
+  const fail = (message, code = "server_error") => respond("response.failed", "failed", { error: { code, message } });
+  const finish = () => {
+    const totals = { usage: toUsage(usage) };
+    if (stopReason === "refusal") {
+      fail(`${model} declined to answer this request.`, "content_policy_violation");
+    } else if (stopReason === "max_tokens" || stopReason === "model_context_window_exceeded") {
+      const incomplete_details = { reason: "max_output_tokens" };
+      respond("response.incomplete", "incomplete", { ...totals, incomplete_details });
+    } else if (stopReason === "schema_enforcement_failed") {
+      fail(`${model} did not keep to the output schema.`);
+    } else {
+      respond("response.completed", "completed", totals);
+    }
+  };
+  return {
+    push(event) {
+      const { type, message, content_block, delta, usage: added, error } = asRecord2(event);
+      switch (type) {
+        case "message_start":
+          usage = { ...asRecord2(asRecord2(message).usage) };
+          respond("response.created", "in_progress");
+          break;
+        case "content_block_start":
+          block = { ...content_block };
+          start();
+          break;
+        case "content_block_delta":
+          extend(asRecord2(delta));
+          break;
+        case "content_block_stop":
+          stop();
+          break;
+        case "message_delta":
+          stopReason = asRecord2(delta).stop_reason;
+          usage = { ...usage, ...asRecord2(added) };
+          break;
+        case "message_stop":
+          finish();
+          break;
+        case "ping":
+          respond("response.in_progress", "in_progress");
+          break;
+        case "error":
+          throw new Error(String(asRecord2(error).message ?? "the provider reported an error"));
+      }
+    },
+    fail
+  };
+}
+
+// src/relay.ts
+var PING_INTERVAL_MS = 1e4;
+var PROXY_ENV_VARS = ["HTTPS_PROXY", "https_proxy", "HTTP_PROXY", "http_proxy", "ALL_PROXY", "all_proxy"];
+function isRelayDisabled(env = process.env, platform = process.platform) {
+  if (/^(1|true|yes)$/i.test(getEnvValue(env, "CCMD_NO_RELAY", platform)?.trim() ?? "")) {
+    return true;
+  }
+  return PROXY_ENV_VARS.some((name) => (getEnvValue(env, name, platform) ?? "").length > 0);
+}
+var DROPPED_HEADERS = new Set([
+  "accept-encoding",
+  "authorization",
+  "connection",
+  "content-encoding",
+  "content-length",
+  "expect",
+  "host",
+  "keep-alive",
+  "transfer-encoding",
+  "x-api-key"
+]);
+var BUSY_RETRY_DELAYS_MS = [500, 1000, 2000, 4000, ...Array(14).fill(8000)];
+var CLOSED_CONNECTION_CODES = new Set(["UND_ERR_SOCKET", "ECONNRESET", "EPIPE"]);
+function readErrorCode(err) {
+  const { code, cause } = err;
+  return cause?.code ?? code ?? "";
+}
+function isFromCodex(req) {
+  return req.url?.startsWith("/v1/responses") ?? false;
+}
+async function readBody(req) {
+  const chunks = [];
+  for await (const chunk of req) {
+    chunks.push(chunk);
+  }
+  return Buffer.concat(chunks);
+}
+function parseRequest(raw, history) {
+  let request;
+  try {
+    request = JSON.parse(raw.toString("utf8"));
+  } catch {}
+  if (!Array.isArray(request?.[history])) {
+    throw new UnsupportedRequestError(`expected a JSON body with an array in \`${history}\``);
+  }
+  return request;
+}
+function errorType(status) {
+  const known = {
+    400: "invalid_request_error",
+    401: "authentication_error",
+    403: "permission_error",
+    404: "not_found_error",
+    413: "request_too_large",
+    429: "rate_limit_error"
+  };
+  return known[status] ?? (status >= 500 ? "api_error" : "invalid_request_error");
+}
+function sendJson(res, status, body) {
+  res.writeHead(status, { "content-type": "application/json" });
+  res.end(JSON.stringify(body));
+}
+function sendError(res, status, message) {
+  sendJson(res, status, { type: "error", error: { type: errorType(status), message } });
+}
+function startStream(res) {
+  res.writeHead(200, { "content-type": "text/event-stream", "cache-control": "no-cache" });
+  return (event) => {
+    res.write(`event: ${String(event.type)}
+data: ${JSON.stringify(event)}
+
+`);
+  };
+}
+async function* readEvents(response) {
+  const parse = (line) => {
+    const data = line.startsWith("data:") ? line.slice("data:".length).trim() : "";
+    return data.startsWith("{") ? [JSON.parse(data)] : [];
+  };
+  const decoder = new TextDecoder;
+  let buffer = "";
+  for await (const chunk of response.body) {
+    buffer += decoder.decode(chunk, { stream: true });
+    const lines = buffer.split(`
+`);
+    buffer = lines.pop() ?? "";
+    for (const line of lines) {
+      yield* parse(line);
+    }
+  }
+  yield* parse(buffer);
+}
+async function translateChat(model, response, send) {
+  const translator = createStreamTranslator(model, send);
+  for await (const chunk of readEvents(response)) {
+    translator.push(chunk);
+  }
+  translator.end();
+}
+async function readErrorMessage(response) {
+  const text = await response.text();
+  try {
+    const message = JSON.parse(text).error?.message;
+    if (typeof message === "string") {
+      return message;
+    }
+  } catch {}
+  return text.slice(0, 500) || `HTTP ${response.status}`;
+}
+async function isBusy(response) {
+  return response.status === 429 && (await readErrorMessage(response.clone())).includes("temporarily unavailable");
+}
+async function isEndpointRefusal(response) {
+  return (response.status === 400 || response.status === 404) && (await readErrorMessage(response.clone())).startsWith("The provider rejected this request");
+}
+async function startRelay(options) {
+  const upstreamUrl = buildCodexBaseUrl(options.baseUrl);
+  const fetchFn = options.fetchFn ?? globalThis.fetch;
+  const token = randomBytes(32).toString("hex");
+  const expectedAuth = Buffer.from(`Bearer ${token}`);
+  const statusLine = options.statusLine ?? null;
+  const statusPath = statusLine && `/status/${randomBytes(32).toString("hex")}`;
+  const models = options.models.filter((model) => typeof model?.id === "string");
+  const endpoints = new Map(models.map((m) => [m.id.toLowerCase(), m.supported_endpoints]));
+  const speaks = (model, endpoint) => endpoints.get(model.toLowerCase())?.includes(endpoint) ?? false;
+  const usedModels = new Set;
+  const withoutResponses = new Set(models.filter((model) => !speaksResponses(model)).map((model) => model.id.toLowerCase()));
+  const staleThinking = new Set;
+  const isAuthorized = (req) => {
+    const actual = Buffer.from(req.headers.authorization ?? "");
+    return actual.length === expectedAuth.length && timingSafeEqual(actual, expectedAuth);
+  };
+  const forward = async (req, path, body, signal, extraHeaders = {}) => {
+    const headers = new Headers(extraHeaders);
+    for (const [name, value] of Object.entries(req.headers)) {
+      if (value !== undefined && !DROPPED_HEADERS.has(name)) {
+        headers.set(name, Array.isArray(value) ? value.join(", ") : value);
+      }
+    }
+    headers.set("authorization", `Bearer ${options.token}`);
+    const post = () => fetchFn(`${upstreamUrl}${path}`, {
+      method: req.method,
+      headers,
+      ...body.length > 0 ? { body } : {},
+      redirect: "error",
+      signal
+    });
+    const send = () => post().catch((err) => {
+      if (signal.aborted || !CLOSED_CONNECTION_CODES.has(readErrorCode(err))) {
+        throw err;
+      }
+      return post();
+    });
+    let response = await send();
+    for (const delay of isFromCodex(req) ? BUSY_RETRY_DELAYS_MS : []) {
+      if (!await isBusy(response)) {
+        break;
+      }
+      await sleep(delay, undefined, { signal });
+      response = await send();
+    }
+    return response;
+  };
+  const passThrough = async (upstream, res) => {
+    const headers = {};
+    upstream.headers.forEach((value, name) => {
+      if (!DROPPED_HEADERS.has(name)) {
+        headers[name] = value;
+      }
+    });
+    res.writeHead(upstream.status, headers);
+    if (upstream.body === null) {
+      res.end();
+      return;
+    }
+    await pipeline(Readable.fromWeb(upstream.body), res);
+  };
+  const relayChat = async (upstream, request, res) => {
+    if (!upstream.ok) {
+      const retryAfter = upstream.headers.get("retry-after");
+      if (retryAfter !== null) {
+        res.setHeader("retry-after", retryAfter);
+      }
+      sendError(res, upstream.status, await readErrorMessage(upstream));
+      return;
+    }
+    if (request.stream !== true) {
+      sendJson(res, 200, toMessagesResponse(request.model, await upstream.json()));
+      return;
+    }
+    const send = startStream(res);
+    const ping = setInterval(() => send({ type: "ping" }), PING_INTERVAL_MS);
+    try {
+      await translateChat(request.model, upstream, send);
+    } catch (err) {
+      send({ type: "error", error: { type: "api_error", message: err.message } });
+    } finally {
+      clearInterval(ping);
+      res.end();
+    }
+  };
+  const forwardNative = async (req, request, signal) => {
+    const post = (isDropped) => forward(req, "/messages", JSON.stringify(dropBlocks(request, isDropped)), signal, {
+      "anthropic-version": "2023-06-01"
+    });
+    const context = createHash3("sha256").update(JSON.stringify([request.system, request.tools])).digest("hex");
+    const toKey = (block) => `${context} ${String(block.signature ?? block.data)}`;
+    const isStale = (block) => isThinking(block) && staleThinking.has(toKey(block));
+    const upstream = await post(isStale);
+    const sent = request.messages.flatMap((message) => toBlocks(message.content)).filter((block) => isThinking(block) && !isStale(block));
+    if (upstream.status !== 400 || sent.length === 0) {
+      return upstream;
+    }
+    const retry = await post(isThinking);
+    if (!retry.ok) {
+      return upstream;
+    }
+    sent.forEach((block) => staleThinking.add(toKey(block)));
+    return retry;
+  };
+  const relayResponses = async (req, source, res, signal) => {
+    const { model } = source;
+    const { request, codexTools } = toMessagesRequest(source);
+    const adapted = adaptRequest(request);
+    const traits = options.getTraits(model);
+    const usesChat = speaks(model, "/chat/completions");
+    const upstream = usesChat ? await forward(req, "/chat/completions", JSON.stringify(toChatRequest(adapted, traits)), signal) : await forwardNative(req, toNativeRequest(adapted, traits), signal);
+    if (!upstream.ok) {
+      await passThrough(upstream, res);
+      return;
+    }
+    withoutResponses.add(model.toLowerCase());
+    const translator = createResponsesTranslator(model, codexTools, startStream(res));
+    const ping = setInterval(() => translator.push({ type: "ping" }), PING_INTERVAL_MS);
+    try {
+      if (usesChat) {
+        await translateChat(model, upstream, translator.push);
+      } else {
+        for await (const event of readEvents(upstream)) {
+          translator.push(event);
+        }
+      }
+    } catch (err) {
+      translator.fail(err.message);
+    } finally {
+      clearInterval(ping);
+      res.end();
+    }
+  };
+  const handleResponses = async (req, raw, res, signal) => {
+    const request = parseRequest(raw, "input");
+    const model = String(request.model);
+    usedModels.add(model);
+    const id = model.toLowerCase();
+    const isUnlistedClaude = !endpoints.has(id) && isClaudeModelId(id);
+    if (!withoutResponses.has(id) && !isUnlistedClaude) {
+      const kept = dropTranslatedReasoning(request);
+      const body = kept === request ? raw : JSON.stringify(kept);
+      const upstream = await forward(req, "/responses", body, signal);
+      if (!speaks(model, "/chat/completions") || !await isEndpointRefusal(upstream)) {
+        await passThrough(upstream, res);
+        return;
+      }
+    }
+    await relayResponses(req, request, res, signal);
+  };
+  const handle = async (req, res) => {
+    if (req.method === "HEAD") {
+      res.writeHead(200).end();
+      return;
+    }
+    if (statusLine !== null && req.url === statusPath) {
+      const text = statusLine.render((await readBody(req)).toString("utf8"));
+      res.writeHead(200, { "content-type": "text/plain; charset=utf-8" }).end(text);
+      return;
+    }
+    if (!isAuthorized(req)) {
+      sendError(res, 401, "this relay only serves the ccmd session that started it");
+      return;
+    }
+    const aborter = new AbortController;
+    res.once("close", () => aborter.abort());
+    const raw = await readBody(req);
+    const url = new URL(req.url ?? "/", "http://relay");
+    const path = `${url.pathname.replace(/^\/v1(?=\/)/, "")}${url.search}`;
+    if (req.method === "POST" && url.pathname === "/v1/responses") {
+      await handleResponses(req, raw, res, aborter.signal);
+      return;
+    }
+    if (req.method !== "POST" || url.pathname !== "/v1/messages") {
+      await passThrough(await forward(req, path, raw, aborter.signal), res);
+      return;
+    }
+    const request = adaptRequest(parseRequest(raw, "messages"));
+    const model = String(request.model);
+    usedModels.add(model);
+    res.once("close", () => statusLine?.noteUse());
+    if (speaks(model, "/chat/completions") && !speaks(model, "/messages")) {
+      const chat = toChatRequest(request, options.getTraits(request.model));
+      const upstream = await forward(req, "/chat/completions", JSON.stringify(chat), aborter.signal);
+      await relayChat(upstream, request, res);
+      return;
+    }
+    const body = JSON.stringify(dropTranslatedThinking(request));
+    await passThrough(await forward(req, path, body, aborter.signal), res);
+  };
+  const server = createServer((req, res) => {
+    handle(req, res).catch((err) => {
+      if (res.headersSent || res.destroyed) {
+        res.destroy();
+      } else if (err instanceof UnsupportedRequestError) {
+        if (isFromCodex(req)) {
+          res.writeHead(400, { "content-type": "text/plain" }).end(err.message);
+        } else {
+          sendError(res, 400, err.message);
+        }
+      } else {
+        const code = readErrorCode(err);
+        sendError(res, 502, `could not reach Command Code: ${err.message}${code ? ` (${code})` : ""}`);
+      }
+    });
+  });
+  server.keepAliveTimeout = 0;
+  server.requestTimeout = 0;
+  const port = await new Promise((resolve) => {
+    server.once("error", () => resolve(null));
+    server.listen(0, "127.0.0.1", () => resolve(server.address().port));
+  });
+  if (port === null) {
+    return null;
+  }
+  return {
+    baseUrl: `http://127.0.0.1:${port}`,
+    token,
+    usedModels,
+    statusUrl: statusPath && `http://127.0.0.1:${port}${statusPath}`,
+    close: () => {
+      statusLine?.close();
+      server.close();
+      server.closeAllConnections();
+    }
+  };
+}
+
+// src/doctor.ts
 function formatDoctorUsage(program = "ccmd") {
   const isCxmd = program === "cxmd";
-  const claudeDesc = isCxmd ? "Check Claude Code setup and /messages models." : "Check Claude Code setup and /messages models (default).";
-  const codexDesc = isCxmd ? "Check Codex CLI setup, config.toml, and /responses models (default)." : "Check Codex CLI setup, config.toml, and /responses models.";
+  const claudeDesc = isCxmd ? "Check Claude Code setup and models." : "Check Claude Code setup and models (default).";
+  const codexDesc = isCxmd ? "Check Codex CLI setup, config.toml, and models (default)." : "Check Codex CLI setup, config.toml, and models.";
   const forwardLabel = isCxmd ? "Codex CLI's" : "Claude Code's";
   return `Usage: ${program} doctor [options]
 
@@ -4719,7 +6554,7 @@ Note: To run ${forwardLabel} own doctor command, use:
 `;
 }
 function tokenFingerprint(token) {
-  return createHash("sha256").update(token, "utf8").digest("hex").slice(0, 8);
+  return createHash4("sha256").update(token, "utf8").digest("hex").slice(0, 8);
 }
 var VERSION_TIMEOUT_MS = 5000;
 function getBinaryVersion(binaryPath, platform, env, timeoutMs = VERSION_TIMEOUT_MS) {
@@ -4830,37 +6665,8 @@ function isConflictingSettingsEnvKey(key) {
   }
   return upper.startsWith("ANTHROPIC_") && upper.endsWith("_BASE_URL") || upper.startsWith("CLAUDE_CODE_USE_");
 }
-function findMainGitRoot(cwd) {
-  let dir = path5.resolve(cwd);
-  while (!fs5.existsSync(path5.join(dir, ".git"))) {
-    const parent = path5.dirname(dir);
-    if (parent === dir) {
-      return null;
-    }
-    dir = parent;
-  }
-  try {
-    const link = fs5.readFileSync(path5.join(dir, ".git"), "utf8");
-    const gitDir = path5.resolve(dir, link.replace(/^gitdir:\s*/, "").trim());
-    const common = path5.resolve(gitDir, fs5.readFileSync(path5.join(gitDir, "commondir"), "utf8").trim());
-    if (path5.basename(common) === ".git") {
-      return path5.dirname(common);
-    }
-  } catch {}
-  return dir;
-}
-function scanClaudeSettingsConflicts(homeDir, cwd, env = process6.env, platform = process6.platform) {
-  const claudeConfigDir = getEnvValue(env, "CLAUDE_CONFIG_DIR", platform);
-  const userConfigDir = claudeConfigDir && claudeConfigDir.length > 0 ? claudeConfigDir : path5.join(homeDir, ".claude");
-  const candidates = [
-    path5.join(userConfigDir, "settings.json"),
-    path5.join(cwd, ".claude", "settings.json"),
-    path5.join(cwd, ".claude", "settings.local.json")
-  ];
-  const gitRoot = platform === "win32" ? null : findMainGitRoot(cwd);
-  if (gitRoot !== null && gitRoot !== path5.resolve(homeDir)) {
-    candidates.push(path5.join(gitRoot, ".claude", "settings.local.json"));
-  }
+function scanClaudeSettingsConflicts(homeDir, cwd, env = process7.env, platform = process7.platform) {
+  const candidates = listClaudeSettingsFiles(homeDir, cwd, env, platform);
   if (platform === "darwin") {
     candidates.push("/Library/Application Support/ClaudeCode/managed-settings.json");
   } else if (platform === "linux") {
@@ -4871,28 +6677,16 @@ function scanClaudeSettingsConflicts(homeDir, cwd, env = process6.env, platform 
   const seen = new Set;
   const findings = [];
   for (const filePath of candidates) {
-    const resolved = path5.resolve(filePath);
+    const resolved = path6.resolve(filePath);
     const dedupKey = platform === "win32" ? resolved.toLowerCase() : resolved;
     if (seen.has(dedupKey)) {
       continue;
     }
     seen.add(dedupKey);
-    let raw;
-    try {
-      raw = fs5.readFileSync(resolved, "utf8");
-    } catch {
+    const obj = readClaudeSettings(resolved);
+    if (obj === null) {
       continue;
     }
-    let parsed;
-    try {
-      parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
-    } catch {
-      continue;
-    }
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      continue;
-    }
-    const obj = parsed;
     const hits = [];
     if (typeof obj.apiKeyHelper === "string" && obj.apiKeyHelper.trim().length > 0) {
       hits.push("apiKeyHelper");
@@ -4900,7 +6694,7 @@ function scanClaudeSettingsConflicts(homeDir, cwd, env = process6.env, platform 
     if (Array.isArray(obj.availableModels) && obj.availableModels.length > 0) {
       hits.push("availableModels");
     }
-    if (path5.basename(resolved).toLowerCase() === "managed-settings.json" && typeof obj.modelPicker === "object" && obj.modelPicker !== null && !Array.isArray(obj.modelPicker)) {
+    if (path6.basename(resolved).toLowerCase() === "managed-settings.json" && typeof obj.modelPicker === "object" && obj.modelPicker !== null && !Array.isArray(obj.modelPicker)) {
       hits.push("modelPicker");
     }
     if (typeof obj.env === "object" && obj.env !== null && !Array.isArray(obj.env)) {
@@ -4916,22 +6710,47 @@ function scanClaudeSettingsConflicts(homeDir, cwd, env = process6.env, platform 
   }
   return findings;
 }
+function describePlan(plan, offered) {
+  if (!plan.hasApiAccess) {
+    return {
+      name: "plan",
+      status: "fail",
+      detail: `${plan.name} has no Provider API access, so Command Code refuses every ccmd request`,
+      remediation: "Move to GOAT or higher, or pay as you go: https://commandcode.ai/docs/provider"
+    };
+  }
+  const included = offered.filter((m) => planNeededFor(plan, m.id) === null).length;
+  const name = plan.name ?? "none (pay as you go)";
+  return {
+    name: "plan",
+    status: "ok",
+    detail: included === offered.length ? `${name}; every model is available` : `${name}; ${included} of ${offered.length} models included (\`ccmd models\` marks the rest)`
+  };
+}
 async function runDoctorCommand(options) {
-  const stdout = options.stdout ?? ((t) => process6.stdout.write(t));
+  const stdout = options.stdout ?? ((t) => process7.stdout.write(t));
   const program = options.program ?? "ccmd";
   const target = options.target ?? "claude";
-  const env = options.env ?? process6.env;
-  const platform = options.platform ?? process6.platform;
+  const env = options.env ?? process7.env;
+  const platform = options.platform ?? process7.platform;
   const safeBaseUrl = stripControlChars(redactUrlCredentials(options.baseUrl));
   const insecureHttp = isInsecureNonLocalHttpUrl(options.baseUrl);
-  const homeDir = options.homeDir || getEnvValue(env, "HOME", platform) || (platform === "win32" ? getEnvValue(env, "USERPROFILE", platform) : undefined) || os5.homedir();
-  const cwd = options.cwd ?? process6.cwd();
+  const homeDir = options.homeDir || getEnvValue(env, "HOME", platform) || (platform === "win32" ? getEnvValue(env, "USERPROFILE", platform) : undefined) || os4.homedir();
+  const cwd = options.cwd ?? process7.cwd();
   if (options.help) {
     stdout(formatDoctorUsage(program));
     return 0;
   }
   const checks = [];
   const resolved = (options.resolveTokenFn ?? (() => resolveToken({ platform, env, homeDir })))();
+  const lookup = resolved === null || options.offline ? null : await lookupPlan({
+    baseUrl: options.baseUrl,
+    token: resolved.token,
+    timeoutMs: 15000,
+    env,
+    platform,
+    fetchFn: options.fetchFn
+  });
   if (resolved === null) {
     checks.push({
       name: "token",
@@ -4940,12 +6759,21 @@ async function runDoctorCommand(options) {
       remediation: `Run \`${program} auth set\` or export COMMAND_CODE_API_KEY.`
     });
   } else {
-    const fp = tokenFingerprint(resolved.token);
-    checks.push({
-      name: "token",
-      status: "ok",
-      detail: `configured (${stripControlChars(resolved.source)}, sha256:${fp}; presence only, not validated)`
-    });
+    const fp = `${stripControlChars(resolved.source)}, sha256:${tokenFingerprint(resolved.token)}`;
+    if (lookup?.kind === "token-rejected") {
+      checks.push({
+        name: "token",
+        status: "fail",
+        detail: `rejected by Command Code (${fp})`,
+        remediation: `Run \`${program} auth set --open\` or \`cmd login\` to replace it.`
+      });
+    } else {
+      checks.push({
+        name: "token",
+        status: "ok",
+        detail: lookup?.kind === "ok" ? `accepted by Command Code (${fp})` : `configured (${fp}; presence only, not validated)`
+      });
+    }
   }
   if (target === "codex") {
     const codexPath = (options.resolveCodexFn ?? (() => resolveCodexExecutable(env, platform, homeDir)))();
@@ -5084,20 +6912,15 @@ async function runDoctorCommand(options) {
       }
     } else if (typeof result.payload === "object" && result.payload !== null && Array.isArray(result.payload.data)) {
       const list = result.payload.data;
-      let countLabel = "";
-      if (target === "codex") {
-        const respCount = filterModels(list, "codex").length;
-        countLabel = `${respCount} /responses-compatible model(s)`;
-      } else {
-        const msgCount = filterModels(list, "claude").length;
-        const hasResp = list.some((m) => typeof m === "object" && m !== null && Array.isArray(m.supported_endpoints) && m.supported_endpoints.includes("/responses"));
-        if (hasResp) {
-          const respCount = filterModels(list, "codex").length;
-          countLabel = `${msgCount} /messages, ${respCount} /responses model(s)`;
-        } else {
-          countLabel = `${msgCount} /messages-compatible model(s)`;
-        }
+      const hasRelay = !isRelayDisabled(env, platform);
+      const usable = {
+        claude: filterModels(list, "claude").filter((m) => hasRelay || speaksMessages(m)),
+        codex: filterModels(list, "codex").filter((m) => hasRelay || speaksResponses(m))
+      };
+      if (lookup?.kind === "ok") {
+        checks.push(describePlan(lookup.plan, usable[target]));
       }
+      const countLabel = `${usable.claude.length} models for Claude Code, ${usable.codex.length} for Codex`;
       checks.push({
         name: "provider",
         status: insecureHttp ? "warn" : "ok",
@@ -5140,6 +6963,91 @@ async function runDoctorCommand(options) {
   return ok ? 0 : 1;
 }
 
+// src/model-picks.ts
+import fs6 from "node:fs";
+import path7 from "node:path";
+function picksFile() {
+  const dir = resolveStateDir();
+  return dir && path7.join(dir, "models.json");
+}
+function readPicks() {
+  const file = picksFile();
+  return file && readClaudeSettings(file) || {};
+}
+function readModelPick(cli) {
+  const pick = readPicks()[cli];
+  return typeof pick === "string" && pick.length > 0 ? pick : null;
+}
+function saveModelPick(cli, model) {
+  const file = picksFile();
+  if (file === null) {
+    return;
+  }
+  try {
+    fs6.mkdirSync(path7.dirname(file), { recursive: true });
+    fs6.writeFileSync(file, `${JSON.stringify({ ...readPicks(), [cli]: model }, null, 2)}
+`);
+  } catch {}
+}
+function readText(file) {
+  try {
+    return fs6.readFileSync(file, "utf8");
+  } catch {
+    return null;
+  }
+}
+function reclaimClaudePick(file, before, isOurs) {
+  const settings = parseClaudeSettings(readText(file));
+  if (settings === null) {
+    return;
+  }
+  const { model: picked, ...rest } = settings;
+  const { model, ...oldRest } = parseClaudeSettings(before) ?? {};
+  if (picked === model || picked !== undefined && !(typeof picked === "string" && isOurs(picked))) {
+    return;
+  }
+  const restored = model === undefined ? rest : { ...settings, model };
+  const text = before !== null && JSON.stringify(rest) === JSON.stringify(oldRest) ? before : `${JSON.stringify(restored, null, 2)}
+`;
+  try {
+    fs6.writeFileSync(file, text);
+  } catch {
+    return;
+  }
+  return picked ?? null;
+}
+var CODEX_PICK_KEYS = ["model", "model_reasoning_effort"];
+function findTopLevelLine(lines, key) {
+  const firstTable = lines.findIndex((line) => /^\s*\[/.test(line));
+  const top = firstTable === -1 ? lines : lines.slice(0, firstTable);
+  return top.findIndex((line) => new RegExp(`^\\s*${key}\\s*=`).test(line));
+}
+function reclaimCodexPick(file, before, isOurs) {
+  const oldLines = (before ?? "").split(`
+`);
+  const lines = (readText(file) ?? "").split(`
+`);
+  const modelLine = lines[findTopLevelLine(lines, "model")];
+  const picked = /=\s*"([^"]+)"/.exec(modelLine ?? "")?.[1];
+  if (picked === undefined || modelLine === oldLines[findTopLevelLine(oldLines, "model")] || !isOurs(picked)) {
+    return;
+  }
+  for (const key of CODEX_PICK_KEYS) {
+    const at = findTopLevelLine(lines, key);
+    const oldLine = oldLines[findTopLevelLine(oldLines, key)];
+    if (at !== -1) {
+      lines.splice(at, 1, ...oldLine === undefined ? [] : [oldLine]);
+    }
+  }
+  try {
+    fs6.writeFileSync(file, lines.join(`
+`));
+  } catch {
+    return;
+  }
+  return picked;
+}
+
 // src/usage.ts
 function formatUsage(version) {
   return `ccmd ${version} - Route Claude Code and Codex CLI through a Command Code subscription
@@ -5150,12 +7058,13 @@ Usage:
   ccmd codex [codex-launcher-options] [--] [codex-args...]
   ccmd auth <set|import|status|clear|help>
   ccmd models [--claude|--codex|--all] [--json]
+  ccmd usage [--json]
   ccmd doctor [--claude|--codex] [--offline] [--json]
   ccmd completions <bash|zsh|fish|powershell|pwsh>
 
 Launch Claude Code (\`ccmd\` / \`ccmd claude\`) or OpenAI Codex CLI (\`cxmd\` /
-\`ccmd codex\`) routed through a Command Code subscription. ccmd itself does not
-edit ~/.claude or ~/.codex.
+\`ccmd codex\`) routed through a Command Code subscription, without touching your
+Claude or Codex logins.
 
 Note: ccmd stops parsing its own flags at the first upstream argument, so
 place ccmd options before Claude/Codex arguments. A leading \`--\` is stripped;
@@ -5163,7 +7072,7 @@ mid-command \`--\` (e.g., \`ccmd mcp add foo -- npx server\`) passes through.
 
 Subcommands:
   claude           Explicit alias for launching Claude Code (same as bare ccmd).
-  codex            Launch OpenAI Codex CLI via /v1/responses (-c overrides only).
+  codex            Launch OpenAI Codex CLI (-c overrides only).
                    Direct shorthand: \`cxmd\`. Run \`cxmd --help\` for options.
   auth set [--open]
                    Store your Command Code token in the OS secret store
@@ -5171,15 +7080,19 @@ Subcommands:
   auth import      Copy apiKey from ~/.commandcode/auth.json into OS store.
   auth status      Show whether a token is configured (never prints the token).
   auth clear       Remove ccmd's stored token from the OS secret store.
-  models           List /messages (default), /responses (--codex), or --all models.
-  doctor           Diagnose token, CLI binary, env/config, and provider.
+  models           List the models for Claude Code (default) or Codex (--codex),
+                   their prices, and which of them your plan includes.
+  usage            Show your plan, its 5-hour and weekly limits, the credits
+                   left, and what you spent over the last 24 hours.
+  doctor           Diagnose token, plan, CLI binary, env/config, and provider.
   completions      Print shell completions for both ccmd and cxmd.
                    Use \`ccmd -- auth ...\` or \`ccmd -- doctor\` for Claude Code.
 
 Claude Code Options:
   --model <id>     Set ANTHROPIC_MODEL for this run. Non-Claude model IDs
                    automatically pin all model tiers and subagents to <id>.
-                   \`default\` means Claude Code's own default model.
+                   \`default\` starts on the best model your plan includes and
+                   forgets the last model you picked in /model.
   --model=<id>     Same as --model <id>.
   --haiku <id>     Override ANTHROPIC_DEFAULT_HAIKU_MODEL for this run.
   --haiku=<id>     Same as --haiku <id>.
@@ -5208,11 +7121,17 @@ Claude Code Options:
                    verbatim to \`claude\` (e.g., \`ccmd -- --help\`).
 
 Environment & Host Isolation (Claude Code):
-  ANTHROPIC_BASE_URL      Set from COMMAND_CODE_BASE_URL (default:
-                          https://api.commandcode.ai/provider).
-  ANTHROPIC_AUTH_TOKEN    Set from the resolved Command Code token (Bearer auth).
-                          Note: child processes spawned by Claude Code inherit
-                          this environment variable.
+  Relay                   Sessions go through a relay in the ccmd process, on
+                          127.0.0.1. It adapts requests that Command Code would
+                          reject, and translates for models that only speak Chat
+                          Completions, so Claude Code can use every model.
+                          Off with CCMD_NO_RELAY=1 or when a proxy variable such
+                          as HTTPS_PROXY is set; only models with a /messages
+                          endpoint work then.
+  ANTHROPIC_BASE_URL      The relay, which forwards to COMMAND_CODE_BASE_URL
+                          (default: https://api.commandcode.ai/provider).
+  ANTHROPIC_AUTH_TOKEN    A one-time token that only the relay accepts. Without
+                          the relay, your Command Code token.
   ANTHROPIC_MODEL         Set when --model is supplied (otherwise inherited).
   ANTHROPIC_CUSTOM_HEADERS
                           Cleared from caller env by default; populated only
@@ -5221,8 +7140,8 @@ Environment & Host Isolation (Claude Code):
   CLAUDE_CODE_MAX_CONTEXT_TOKENS
                           Set only when --context-window or
                           COMMAND_CODE_MAX_CONTEXT_TOKENS is specified, or to
-                          200000 in interactive sessions with xhigh effort
-                          (unless DISABLE_COMPACT is set).
+                          200000 with xhigh effort when models with a window
+                          below 1M are on offer (unless DISABLE_COMPACT is set).
   CLAUDE_CODE_AUTO_COMPACT_WINDOW
                           Set to min(maxContextTokens, 1000000) when >= 100k
                           and unset in the caller environment.
@@ -5238,14 +7157,23 @@ Environment & Host Isolation (Claude Code):
                           claude.ai MCP servers & feedback/error reporting,
                           sets CLAUDE_CODE_AUTO_MODE_SERVER=0 (if unset), and
                           unsets 39 competing env vars.
-  Interactive /model      In TTY sessions (unless --settings, -p, --bare, or
-                          CCMD_NO_MODEL_PICKER=1 is set), fetches Command Code's
-                          /messages models, sets ANTHROPIC_DEFAULT_MODEL (when
-                          unset) so Row 1 does not show first-party pricing,
-                          and injects inline --settings modelPicker so
-                          non-Claude models appear in /model. Press \`s\` in
-                          /model to switch for this session only without writing
-                          to ~/.claude/settings.json.
+  Plan                    When your plan lacks some models, sets the unset ones
+                          of ANTHROPIC_DEFAULT_{OPUS,FABLE,SONNET,HAIKU}_MODEL to
+                          the closest model it includes, so that aliases work.
+  /model                  Lists every Command Code model through --settings
+                          (unless you pass --settings or --bare, or set
+                          CCMD_NO_MODEL_PICKER=1). Enter remembers the model for
+                          your next ccmd session; when this one ends, ccmd puts
+                          the \`model\` in ~/.claude/settings.json back, so plain
+                          \`claude\` is unaffected. \`s\` switches this session only.
+  Status line             Shows your plan, how much of its 5-hour and weekly limits
+                          is used, the credits left, and the current model. It
+                          takes Command Code some minutes to count a request.
+                          Left out when your Claude Code settings have a
+                          statusLine, with CCMD_NO_STATUS_LINE=1, without the
+                          relay, and on Windows.
+  Background sessions     Off (CLAUDE_CODE_DISABLE_AGENT_VIEW=1 unless you set it):
+                          they outlive ccmd and may run on your Claude login.
 
 Secret Resolution Order:
   1. COMMAND_CODE_TOKEN, COMMAND_CODE_API_KEY, COMMANDCODE_API_KEY, or
@@ -5274,10 +7202,10 @@ Quick Start:
   ccmd auth set
   ccmd doctor
   ccmd models
-  ccmd --model deepseek/deepseek-v4-flash
+  ccmd --model Qwen/Qwen4-Max
   ccmd claude --model claude-sonnet-5-6
-  cxmd --model gpt-5.3-codex --effort high
-  ccmd codex --model gpt-5.3-codex --effort high
+  cxmd --model gpt-6-luna --effort high
+  ccmd codex --model gpt-6-luna --effort high
 `;
 }
 // package.json
@@ -5299,17 +7227,17 @@ function spawnWithSignals(executablePath, args, childEnv, label, program, onClea
   let spawnCommand = executablePath;
   let spawnArgs = [...args];
   let windowsVerbatimArguments = false;
-  if (isWindowsBatchFile(executablePath, process7.platform)) {
+  if (isWindowsBatchFile(executablePath, process8.platform)) {
     try {
-      const cmdSpawn = buildWindowsCmdSpawn(executablePath, args, process7.env);
+      const cmdSpawn = buildWindowsCmdSpawn(executablePath, args, process8.env);
       spawnCommand = cmdSpawn.command;
       spawnArgs = cmdSpawn.args;
       windowsVerbatimArguments = true;
     } catch (err) {
       runOnCleanup();
-      process7.stderr.write(`${program}: ${err.message}
+      process8.stderr.write(`${program}: ${err.message}
 `);
-      process7.exitCode = 1;
+      process8.exitCode = 1;
       return;
     }
   }
@@ -5323,9 +7251,9 @@ function spawnWithSignals(executablePath, args, childEnv, label, program, onClea
     });
   } catch (err) {
     runOnCleanup();
-    process7.stderr.write(`${program}: failed to launch ${label}: ${err.message}
+    process8.stderr.write(`${program}: failed to launch ${label}: ${err.message}
 `);
-    process7.exitCode = 127;
+    process8.exitCode = 127;
     return;
   }
   const onSigInt = () => {};
@@ -5344,88 +7272,116 @@ function spawnWithSignals(executablePath, args, childEnv, label, program, onClea
     }
   };
   const cleanup = () => {
-    process7.off("SIGINT", onSigInt);
-    process7.off("SIGTERM", onSigTerm);
-    process7.off("SIGHUP", onSigHup);
-    process7.off("exit", runOnCleanup);
+    process8.off("SIGINT", onSigInt);
+    process8.off("SIGTERM", onSigTerm);
+    process8.off("SIGHUP", onSigHup);
+    process8.off("exit", runOnCleanup);
     runOnCleanup();
   };
-  process7.once("exit", runOnCleanup);
-  process7.on("SIGINT", onSigInt);
-  process7.on("SIGTERM", onSigTerm);
-  process7.on("SIGHUP", onSigHup);
+  process8.once("exit", runOnCleanup);
+  process8.on("SIGINT", onSigInt);
+  process8.on("SIGTERM", onSigTerm);
+  process8.on("SIGHUP", onSigHup);
   child.once("error", (err) => {
     cleanup();
-    process7.stderr.write(`${program}: failed to launch ${label}: ${err.message}
+    process8.stderr.write(`${program}: failed to launch ${label}: ${err.message}
 `);
-    process7.exitCode = 127;
+    process8.exitCode = 127;
   });
   child.once("exit", (code, signal) => {
     cleanup();
     if (signal !== null) {
-      const sigNum = os6.constants.signals[signal];
+      const sigNum = os5.constants.signals[signal];
       const fallbackCode = typeof sigNum === "number" ? 128 + sigNum : 1;
       if (signal !== "SIGPIPE") {
         try {
-          process7.kill(process7.pid, signal);
+          process8.kill(process8.pid, signal);
         } catch {}
       }
-      process7.exit(fallbackCode);
+      process8.exit(fallbackCode);
       return;
     }
-    process7.exitCode = code ?? 1;
+    process8.exitCode = code ?? 1;
+  });
+}
+function reportPlan(lookup, program) {
+  if (lookup.kind === "token-rejected") {
+    process8.stderr.write(`${program}: warning: Command Code rejected your token; replace it with \`${program} auth set --open\` or \`cmd login\`.
+`);
+  }
+  if (lookup.kind !== "ok") {
+    return null;
+  }
+  if (!lookup.plan.hasApiAccess) {
+    process8.stderr.write(`${program}: warning: your ${lookup.plan.name} plan has no Provider API access, so Command Code will refuse every request (https://commandcode.ai/docs/provider).
+`);
+  }
+  return lookup.plan;
+}
+function reportNotice(notice, program) {
+  if (notice !== null) {
+    process8.stderr.write(`${program}: ${stripControlChars(notice)}
+`);
+  }
+}
+function startModelRelay(provider, models, { traits }, statusLine = null) {
+  return startRelay({
+    ...provider,
+    models: models ?? [],
+    getTraits: (id) => traits.get(id.toLowerCase()) ?? { efforts: [], seesImages: true },
+    statusLine
   });
 }
 async function main() {
   const program = detectProgramName();
-  const parsed = parseArgs(process7.argv.slice(2), { program });
+  const parsed = parseArgs(process8.argv.slice(2), { program });
   if (parsed.kind === "help") {
-    process7.stdout.write(formatUsage(VERSION));
-    process7.exitCode = 0;
+    process8.stdout.write(formatUsage(VERSION));
+    process8.exitCode = 0;
     return;
   }
   if (parsed.kind === "codex-help") {
-    process7.stdout.write(formatCodexUsage(VERSION, program));
-    process7.exitCode = 0;
+    process8.stdout.write(formatCodexUsage(VERSION, program));
+    process8.exitCode = 0;
     return;
   }
   if (parsed.kind === "version") {
-    process7.stdout.write(`${program} ${VERSION}
+    process8.stdout.write(`${program} ${VERSION}
 `);
-    process7.exitCode = 0;
+    process8.exitCode = 0;
     return;
   }
   if (parsed.kind === "auth") {
     if (parsed.subcommand !== "help") {
-      const guardErr = checkBunDotenvGuard({ env: process7.env, platform: process7.platform });
+      const guardErr = checkBunDotenvGuard({ env: process8.env, platform: process8.platform });
       if (guardErr !== null) {
-        process7.stderr.write(`${program}: ${guardErr}
+        process8.stderr.write(`${program}: ${guardErr}
 `);
-        process7.exitCode = 1;
+        process8.exitCode = 1;
         return;
       }
     }
     const code = await runAuthCommand(parsed.subcommand, {
       program,
       openBrowser: parsed.openBrowser,
-      platform: process7.platform,
-      env: process7.env
+      platform: process8.platform,
+      env: process8.env
     });
-    process7.exitCode = code;
+    process8.exitCode = code;
     return;
   }
   if (parsed.kind === "models") {
     if (!parsed.help) {
-      const guardErr = checkBunDotenvGuard({ env: process7.env, platform: process7.platform });
+      const guardErr = checkBunDotenvGuard({ env: process8.env, platform: process8.platform });
       if (guardErr !== null) {
-        process7.stderr.write(`${program}: ${guardErr}
+        process8.stderr.write(`${program}: ${guardErr}
 `);
-        process7.exitCode = 1;
+        process8.exitCode = 1;
         return;
       }
     }
-    const baseUrl = resolveBaseUrl(process7.env, process7.platform);
-    const resolved = parsed.help ? null : resolveToken({ platform: process7.platform, env: process7.env });
+    const baseUrl = resolveBaseUrl(process8.env, process8.platform);
+    const resolved = parsed.help ? null : resolveToken({ platform: process8.platform, env: process8.env });
     const code = await runModelsCommand({
       program,
       target: parsed.target,
@@ -5433,23 +7389,59 @@ async function main() {
       help: parsed.help,
       baseUrl,
       token: resolved?.token ?? null,
-      env: process7.env,
-      platform: process7.platform
+      hasRelay: !isRelayDisabled(),
+      env: process8.env,
+      platform: process8.platform,
+      lookUpDetails: async () => {
+        const lookup = resolved && await lookupPlanOrLast({ baseUrl, token: resolved.token, timeoutMs: 15000 });
+        return {
+          planNeeded: lookup?.kind === "ok" && lookup.plan.locked.size > 0 ? (model) => planNeededFor(lookup.plan, model) : null,
+          priceOf: lookup !== null && lookup.prices.size > 0 ? (model) => priceOf(lookup, model) : null
+        };
+      }
     });
-    process7.exitCode = code;
+    process8.exitCode = code;
+    return;
+  }
+  if (parsed.kind === "usage") {
+    if (parsed.help) {
+      process8.stdout.write(formatUsageCommandHelp(program));
+      return;
+    }
+    const guardErr = checkBunDotenvGuard({ env: process8.env, platform: process8.platform });
+    if (guardErr !== null) {
+      process8.stderr.write(`${program}: ${guardErr}
+`);
+      process8.exitCode = 1;
+      return;
+    }
+    const resolved = resolveToken({ platform: process8.platform, env: process8.env });
+    if (resolved === null) {
+      process8.stderr.write(formatMissingTokenError(process8.platform, process8.env, undefined, program));
+      process8.exitCode = 1;
+      return;
+    }
+    process8.exitCode = await runUsageCommand({
+      program,
+      json: parsed.json,
+      baseUrl: resolveBaseUrl(process8.env, process8.platform),
+      token: resolved.token,
+      env: process8.env,
+      platform: process8.platform
+    });
     return;
   }
   if (parsed.kind === "doctor") {
     if (!parsed.help) {
-      const guardErr = checkBunDotenvGuard({ env: process7.env, platform: process7.platform });
+      const guardErr = checkBunDotenvGuard({ env: process8.env, platform: process8.platform });
       if (guardErr !== null) {
-        process7.stderr.write(`${program}: ${guardErr}
+        process8.stderr.write(`${program}: ${guardErr}
 `);
-        process7.exitCode = 1;
+        process8.exitCode = 1;
         return;
       }
     }
-    const baseUrl = resolveBaseUrl(process7.env, process7.platform);
+    const baseUrl = resolveBaseUrl(process8.env, process8.platform);
     const code = await runDoctorCommand({
       program,
       target: parsed.target,
@@ -5458,10 +7450,10 @@ async function main() {
       help: parsed.help,
       version: VERSION,
       baseUrl,
-      env: process7.env,
-      platform: process7.platform
+      env: process8.env,
+      platform: process8.platform
     });
-    process7.exitCode = code;
+    process8.exitCode = code;
     return;
   }
   if (parsed.kind === "completions") {
@@ -5470,179 +7462,226 @@ async function main() {
       shell: parsed.shell,
       help: parsed.help
     });
-    process7.exitCode = code;
+    process8.exitCode = code;
     return;
   }
   if (parsed.kind === "error") {
-    process7.stderr.write(`${program}: ${parsed.message}
+    process8.stderr.write(`${program}: ${parsed.message}
 `);
-    process7.exitCode = parsed.exitCode;
+    process8.exitCode = parsed.exitCode;
     return;
   }
-  const guardErr = checkBunDotenvGuard({ env: process7.env, platform: process7.platform });
+  const guardErr = checkBunDotenvGuard({ env: process8.env, platform: process8.platform });
   if (guardErr !== null) {
-    process7.stderr.write(`${program}: ${guardErr}
+    process8.stderr.write(`${program}: ${guardErr}
 `);
-    process7.exitCode = 1;
+    process8.exitCode = 1;
     return;
   }
-  const rawBaseUrl = resolveBaseUrl(process7.env, process7.platform);
-  const urlCheck = validateBaseUrl(rawBaseUrl, process7.env, process7.platform);
+  const rawBaseUrl = resolveBaseUrl(process8.env, process8.platform);
+  const urlCheck = validateBaseUrl(rawBaseUrl, process8.env, process8.platform);
   if (!urlCheck.ok) {
-    process7.stderr.write(`${program}: ${stripControlChars(urlCheck.message)}
+    process8.stderr.write(`${program}: ${stripControlChars(urlCheck.message)}
 `);
-    process7.exitCode = 2;
+    process8.exitCode = 2;
     return;
   }
   const baseUrl = urlCheck.url;
   const resolved = resolveToken({
-    platform: process7.platform,
-    env: process7.env
+    platform: process8.platform,
+    env: process8.env
   });
   if (resolved === null) {
-    process7.stderr.write(formatMissingTokenError(process7.platform, process7.env, undefined, program));
-    process7.exitCode = 1;
+    process8.stderr.write(formatMissingTokenError(process8.platform, process8.env, undefined, program));
+    process8.exitCode = 1;
     return;
   }
-  const contextWindow = resolveContextWindow(parsed.contextWindow, process7.env, process7.platform);
+  const contextWindow = resolveContextWindow(parsed.contextWindow, process8.env, process8.platform);
   if (!contextWindow.ok) {
-    process7.stderr.write(`${program}: ${contextWindow.message}
+    process8.stderr.write(`${program}: ${contextWindow.message}
 `);
-    process7.exitCode = 2;
+    process8.exitCode = 2;
     return;
   }
-  const zdr = isZdrEnabled(parsed.zdr, process7.env, process7.platform);
+  const zdr = isZdrEnabled(parsed.zdr, process8.env, process8.platform);
+  const lookupOptions = {
+    baseUrl,
+    token: resolved.token,
+    timeoutMs: LAUNCH_LOOKUP_TIMEOUT_MS,
+    env: process8.env,
+    platform: process8.platform
+  };
+  const isInteractive = Boolean(process8.stdin.isTTY && process8.stdout.isTTY);
+  const cleanups = [];
+  const runCleanups = () => {
+    for (const cleanup of cleanups) {
+      cleanup();
+    }
+  };
   if (parsed.kind === "codex") {
     let codexHeaders;
     try {
-      codexHeaders = resolveCodexCustomHeaders(process7.env, zdr, process7.platform);
+      codexHeaders = resolveCodexCustomHeaders(process8.env, zdr, process8.platform);
     } catch (err) {
-      process7.stderr.write(`${program}: ${err.message}
+      process8.stderr.write(`${program}: ${err.message}
 `);
-      process7.exitCode = 2;
+      process8.exitCode = 2;
       return;
     }
-    const ambiguousWarning = getAmbiguousCxmdArgWarning(process7.argv.slice(2), program);
+    const ambiguousWarning = getAmbiguousCxmdArgWarning(process8.argv.slice(2), program);
     if (ambiguousWarning !== null) {
-      process7.stderr.write(ambiguousWarning);
+      process8.stderr.write(ambiguousWarning);
     }
-    if (hasCodexProfileFlag(parsed.codexArgs)) {
-      process7.stderr.write(`${program}: warning: -p/--profile layers external Codex config; verify routing with \`${program} doctor\`.
+    const codexLaunch = describeCodexLaunch(parsed.codexArgs);
+    const forwardedModel = extractCodexRequestedModels(parsed.codexArgs).at(-1) ?? null;
+    const useModelFlag = codexLaunch.isTui && forwardedModel === null;
+    const usesRelay = codexLaunch.isChat && !isRelayDisabled();
+    const hasProfile = hasCodexProfileFlag(parsed.codexArgs);
+    if (hasProfile) {
+      process8.stderr.write(`${program}: warning: -p/--profile layers external Codex config; verify routing with \`${program} doctor\`.
 `);
     }
     if (parsed.dryRun) {
       try {
-        process7.stdout.write(formatCodexDryRun({
+        process8.stdout.write(formatCodexDryRun({
           program,
           tokenSource: resolved.source,
           baseUrl,
           model: parsed.model,
+          useModelFlag,
           subagentModel: parsed.subagentModel,
           reviewModel: parsed.reviewModel,
           pinTiers: parsed.pinTiers,
           effort: parsed.effort,
           maxContextTokens: contextWindow.value,
-          modelCatalogNote: shouldInjectCodexModelCatalog(parsed.codexArgs, {
-            env: process7.env,
-            platform: process7.platform,
-            stdinIsTTY: true,
-            stdoutIsTTY: true
-          }),
+          relayNote: usesRelay,
+          lookupNote: codexLaunch.isChat,
           headers: codexHeaders,
           codexArgs: parsed.codexArgs
         }));
-        process7.exitCode = 0;
+        process8.exitCode = 0;
       } catch (err) {
-        process7.stderr.write(`${program}: ${err.message}
+        process8.stderr.write(`${program}: ${err.message}
 `);
-        process7.exitCode = 2;
+        process8.exitCode = 2;
       }
       return;
     }
-    const codexPath = resolveCodexExecutable(process7.env, process7.platform);
+    const codexPath = resolveCodexExecutable(process8.env, process8.platform);
     if (codexPath === null) {
-      const searchHint = process7.platform === "win32" ? "~/.local/bin or %APPDATA%\\npm" : "~/.local/bin, /opt/homebrew/bin, or /usr/local/bin";
-      process7.stderr.write(`${program}: 'codex' executable not found on PATH or in ${searchHint}
+      const searchHint = process8.platform === "win32" ? "~/.local/bin or %APPDATA%\\npm" : "~/.local/bin, /opt/homebrew/bin, or /usr/local/bin";
+      process8.stderr.write(`${program}: 'codex' executable not found on PATH or in ${searchHint}
 `);
-      process7.exitCode = 127;
+      process8.exitCode = 127;
       return;
     }
-    let catalog = null;
-    if (shouldInjectCodexModelCatalog(parsed.codexArgs, {
-      env: process7.env,
-      platform: process7.platform,
-      stdinIsTTY: Boolean(process7.stdin.isTTY),
-      stdoutIsTTY: Boolean(process7.stdout.isTTY)
-    })) {
-      const selectedModels = [
-        parsed.model,
-        parsed.subagentModel,
-        parsed.reviewModel,
-        ...extractCodexRequestedModels(parsed.codexArgs)
-      ];
-      catalog = await prepareCodexModelCatalogFile({
-        baseUrl,
-        token: resolved.token,
-        codexPath,
-        selectedModels,
-        env: process7.env,
-        platform: process7.platform
-      });
+    let model = parsed.model;
+    let catalogPath = null;
+    let relay = null;
+    if (codexLaunch.isChat) {
+      const [allModels, lookup, bundled] = await Promise.all([
+        fetchProviderModels(lookupOptions),
+        lookupPlanOrLast(lookupOptions),
+        readBundledCodexModelsAsync(codexPath)
+      ]);
+      const plan = reportPlan(lookup, program);
+      if (allModels === null) {
+        reportNotice("warning: could not load Command Code's model list.", program);
+      }
+      relay = usesRelay ? await startModelRelay({ baseUrl, token: resolved.token }, allModels, lookup) : null;
+      if (relay !== null) {
+        cleanups.push(relay.close);
+      }
+      const models = allModels?.filter((m) => relay !== null || speaksResponses(m)) ?? null;
+      if (models !== null && bundled !== null) {
+        const requested = forwardedModel ?? parsed.model;
+        const lastPick = hasProfile ? null : readModelPick("codex");
+        const saved = hasProfile ? null : readSavedCodexModel(resolveHomeDir(), process8.cwd());
+        const ranked = rankCodexModels(models, bundled).map((entry) => entry.id);
+        const pick = relay !== null || ranked.includes(lastPick ?? "") ? lastPick : null;
+        const choice = chooseCodexModel({
+          plan,
+          ranked,
+          requested,
+          saved: pick ? { model: pick, origin: "your last pick" } : saved ? { model: saved, origin: "your Codex config" } : null,
+          codexDefault: hasProfile ? null : findCodexDefaultModel(bundled)
+        });
+        reportNotice(choice.notice, program);
+        model ??= choice.model ?? (requested === null ? pick : null);
+        if (isInteractive) {
+          const configFile = resolveCodexConfigFile();
+          const before = readText(configFile);
+          cleanups.push(() => {
+            const picked = reclaimCodexPick(configFile, before, (id) => ranked.includes(id));
+            if (picked !== undefined) {
+              saveModelPick("codex", picked);
+            }
+          });
+        }
+        const catalogJson = codexLaunch.takesCatalog && !isModelPickerDisabled() ? buildCodexModelCatalogJson(models, bundled, {
+          selectedModels: [model, requested, parsed.subagentModel, parsed.reviewModel],
+          planNeeded: (id) => planNeededFor(plan, id),
+          priceOf: (id) => priceOf(lookup, id)
+        }) : null;
+        const catalog = catalogJson === null ? null : writeTempFile("ccmd-codex-catalog-", "catalog.json", catalogJson);
+        if (catalog !== null) {
+          catalogPath = catalog.filePath;
+          cleanups.push(catalog.cleanup);
+        }
+      }
     }
     let configArgs;
     let childEnv;
     try {
       configArgs = buildCodexConfigArgs({
-        baseUrl,
-        model: parsed.model,
+        baseUrl: relay?.baseUrl ?? baseUrl,
+        model,
+        useModelFlag,
         subagentModel: parsed.subagentModel,
         reviewModel: parsed.reviewModel,
         pinTiers: parsed.pinTiers,
         effort: parsed.effort,
         maxContextTokens: contextWindow.value,
-        modelCatalogPath: catalog?.filePath ?? null,
+        modelCatalogPath: catalogPath,
         headers: codexHeaders
       });
-      childEnv = buildCodexChildEnv(process7.env, {
-        token: resolved.token,
+      childEnv = buildCodexChildEnv(process8.env, {
+        token: relay?.token ?? resolved.token,
         headers: codexHeaders,
-        platform: process7.platform
+        platform: process8.platform
       });
     } catch (err) {
-      catalog?.cleanup();
-      process7.stderr.write(`${program}: ${err.message}
+      runCleanups();
+      process8.stderr.write(`${program}: ${err.message}
 `);
-      process7.exitCode = 2;
+      process8.exitCode = 2;
       return;
     }
-    spawnWithSignals(codexPath, [...configArgs, ...parsed.codexArgs], childEnv, "codex", program, catalog?.cleanup);
+    spawnWithSignals(codexPath, [...configArgs, ...parsed.codexArgs], childEnv, "codex", program, runCleanups);
     return;
   }
   if (parsed.model === "default") {
     parsed.model = null;
-    deleteEnvKeyCaseAware(process7.env, "ANTHROPIC_MODEL", process7.platform);
+    deleteEnvKeyCaseAware(process8.env, "ANTHROPIC_MODEL", process8.platform);
     if (!isClaudeSubcommand(parsed.claudeArgs[0])) {
       parsed.claudeArgs = ["--model", "default", ...parsed.claudeArgs];
     }
   }
-  const autoCompactWindow = resolveAutoCompactWindow(contextWindow.value, process7.env, process7.platform);
+  const autoCompactWindow = resolveAutoCompactWindow(contextWindow.value, process8.env, process8.platform);
   let customHeaders;
   try {
-    customHeaders = resolveCustomHeaders(process7.env, zdr, process7.platform);
+    customHeaders = resolveCustomHeaders(process8.env, zdr, process8.platform);
   } catch (err) {
-    process7.stderr.write(`${program}: ${err.message}
+    process8.stderr.write(`${program}: ${err.message}
 `);
-    process7.exitCode = 2;
+    process8.exitCode = 2;
     return;
   }
-  const selectedModel = parsed.model ?? getEnvValue(process7.env, "ANTHROPIC_MODEL", process7.platform) ?? null;
-  const pickerCapabilities = resolvePickerCapabilities({
-    effort: parsed.effort ?? getEnvValue(process7.env, "CLAUDE_CODE_EFFORT_LEVEL", process7.platform) ?? null,
-    hasContextWindow: contextWindow.value !== null || Number.parseInt(getEnvValue(process7.env, "CLAUDE_CODE_MAX_CONTEXT_TOKENS", process7.platform) ?? "", 10) > 0,
-    compactDisabled: /^(1|true|yes|on)$/i.test(getEnvValue(process7.env, "DISABLE_COMPACT", process7.platform)?.trim() ?? "")
-  });
+  const launch = describeClaudeLaunch(parsed.claudeArgs);
+  const usesRelay = launch.isChat && launch.isForeground && !isRelayDisabled();
+  const requestedModel = launch.model ?? parsed.model ?? getEnvValue(process8.env, "ANTHROPIC_MODEL", process8.platform) ?? null;
   if (parsed.dryRun) {
-    process7.stdout.write(formatDryRun({
+    process8.stdout.write(formatDryRun({
       tokenSource: resolved.source,
       baseUrl,
       model: parsed.model,
@@ -5651,50 +7690,104 @@ async function main() {
       pinTiers: parsed.pinTiers,
       zdr,
       effort: parsed.effort,
-      inheritedEffort: getEnvValue(process7.env, "CLAUDE_CODE_EFFORT_LEVEL", process7.platform),
+      inheritedEffort: getEnvValue(process8.env, "CLAUDE_CODE_EFFORT_LEVEL", process8.platform),
       maxContextTokens: contextWindow.value,
-      inheritedMaxContextTokens: getEnvValue(process7.env, "CLAUDE_CODE_MAX_CONTEXT_TOKENS", process7.platform),
+      inheritedMaxContextTokens: getEnvValue(process8.env, "CLAUDE_CODE_MAX_CONTEXT_TOKENS", process8.platform),
       autoCompactWindow,
-      inheritedAutoCompactWindow: getEnvValue(process7.env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW", process7.platform),
-      inheritedModel: getEnvValue(process7.env, "ANTHROPIC_MODEL", process7.platform),
-      inheritedDefaultModel: getEnvValue(process7.env, "ANTHROPIC_DEFAULT_MODEL", process7.platform),
-      inheritedAutoModeServer: getEnvValue(process7.env, "CLAUDE_CODE_AUTO_MODE_SERVER", process7.platform),
-      secureStorageDir: resolveClaudeSecureStorageDir(process7.env, process7.platform),
-      inheritedSecureStorageDir: getEnvValue(process7.env, "CLAUDE_SECURESTORAGE_CONFIG_DIR", process7.platform),
+      inheritedAutoCompactWindow: getEnvValue(process8.env, "CLAUDE_CODE_AUTO_COMPACT_WINDOW", process8.platform),
+      inheritedModel: getEnvValue(process8.env, "ANTHROPIC_MODEL", process8.platform),
+      inheritedDefaultModel: getEnvValue(process8.env, "ANTHROPIC_DEFAULT_MODEL", process8.platform),
+      inheritedAutoModeServer: getEnvValue(process8.env, "CLAUDE_CODE_AUTO_MODE_SERVER", process8.platform),
+      secureStorageDir: resolveClaudeSecureStorageDir(process8.env, process8.platform),
+      inheritedSecureStorageDir: getEnvValue(process8.env, "CLAUDE_SECURESTORAGE_CONFIG_DIR", process8.platform),
       inheritedTiers: {
-        fable: getEnvValue(process7.env, "ANTHROPIC_DEFAULT_FABLE_MODEL", process7.platform),
-        opus: getEnvValue(process7.env, "ANTHROPIC_DEFAULT_OPUS_MODEL", process7.platform),
-        sonnet: getEnvValue(process7.env, "ANTHROPIC_DEFAULT_SONNET_MODEL", process7.platform),
-        haiku: getEnvValue(process7.env, "ANTHROPIC_DEFAULT_HAIKU_MODEL", process7.platform),
-        smallFast: getEnvValue(process7.env, "ANTHROPIC_SMALL_FAST_MODEL", process7.platform),
-        subagent: getEnvValue(process7.env, "CLAUDE_CODE_SUBAGENT_MODEL", process7.platform),
-        autoMode: getEnvValue(process7.env, "CLAUDE_CODE_AUTO_MODE_MODEL", process7.platform),
-        bgClassifier: getEnvValue(process7.env, "CLAUDE_CODE_BG_CLASSIFIER_MODEL", process7.platform)
+        fable: getEnvValue(process8.env, "ANTHROPIC_DEFAULT_FABLE_MODEL", process8.platform),
+        opus: getEnvValue(process8.env, "ANTHROPIC_DEFAULT_OPUS_MODEL", process8.platform),
+        sonnet: getEnvValue(process8.env, "ANTHROPIC_DEFAULT_SONNET_MODEL", process8.platform),
+        haiku: getEnvValue(process8.env, "ANTHROPIC_DEFAULT_HAIKU_MODEL", process8.platform),
+        smallFast: getEnvValue(process8.env, "ANTHROPIC_SMALL_FAST_MODEL", process8.platform),
+        subagent: getEnvValue(process8.env, "CLAUDE_CODE_SUBAGENT_MODEL", process8.platform),
+        autoMode: getEnvValue(process8.env, "CLAUDE_CODE_AUTO_MODE_MODEL", process8.platform),
+        bgClassifier: getEnvValue(process8.env, "CLAUDE_CODE_BG_CLASSIFIER_MODEL", process8.platform)
       },
       customHeaders,
-      modelPickerNote: shouldInjectClaudeModelPicker(parsed.claudeArgs, {
-        env: process7.env,
-        platform: process7.platform,
-        stdinIsTTY: true,
-        stdoutIsTTY: true
-      }),
-      pickerContextTokens: pickerCapabilities.contextTokens,
+      relayNote: usesRelay,
+      lookupNote: launch.isChat,
       claudeArgs: parsed.claudeArgs
     }));
-    process7.exitCode = 0;
+    process8.exitCode = 0;
     return;
   }
-  const claudePath = resolveClaudeExecutable(process7.env, process7.platform);
+  const claudePath = resolveClaudeExecutable(process8.env, process8.platform);
   if (claudePath === null) {
-    process7.stderr.write(`${program}: 'claude' executable not found on PATH or in ~/.local/bin or ~/.claude/local
+    process8.stderr.write(`${program}: 'claude' executable not found on PATH or in ~/.local/bin or ~/.claude/local
 `);
-    process7.exitCode = 127;
+    process8.exitCode = 127;
     return;
   }
-  const childEnv = buildChildEnv(process7.env, {
-    baseUrl,
-    token: resolved.token,
-    model: parsed.model,
+  let model = parsed.model;
+  let familyEnv = {};
+  let models = [];
+  let plan = null;
+  let priceOfModel = () => null;
+  let relay = null;
+  if (launch.isChat) {
+    const [allModels, lookup] = await Promise.all([
+      fetchProviderModels(lookupOptions),
+      lookupPlanOrLast(lookupOptions)
+    ]);
+    plan = reportPlan(lookup, program);
+    priceOfModel = (id) => priceOf(lookup, id);
+    const homeDir = resolveHomeDir();
+    const settingsFiles = listClaudeSettingsFiles(homeDir, process8.cwd(), process8.env, process8.platform);
+    const statusLine = lookup.kind === "ok" && launch.takesSettings && !isStatusLineDisabled() && !hasClaudeStatusLine(settingsFiles) ? createStatusLine({
+      plan: lookup.plan.name,
+      credits: lookup.credits,
+      fetchCredits: (signal) => fetchCredits({ ...lookupOptions, orgId: lookup.orgId, signal })
+    }) : null;
+    relay = usesRelay ? await startModelRelay({ baseUrl, token: resolved.token }, allModels, lookup, statusLine) : null;
+    if (relay !== null) {
+      cleanups.push(relay.close);
+    }
+    models = (allModels ?? []).filter((m) => relay !== null || speaksMessages(m));
+    if (allModels === null) {
+      reportNotice("warning: could not load Command Code's model list.", program);
+    }
+    if (requestedModel === "default") {
+      saveModelPick("claude", null);
+    }
+    const isUsable = (id) => describeUnavailable(plan, models.map((m) => m.id), id) === null;
+    const conversationModel = launch.resumes && readConversationModel(launch.resumes, homeDir, process8.cwd());
+    const lastPick = readModelPick("claude");
+    const pick = relay !== null || lastPick && isUsable(lastPick) ? lastPick : null;
+    const startingModel = conversationModel && isUsable(conversationModel) ? conversationModel : pick;
+    const saved = readSavedClaudeModel(settingsFiles);
+    const choice = chooseClaudeModels({
+      plan,
+      models,
+      requested: requestedModel,
+      saved: startingModel ? { model: startingModel, origin: "your last pick" } : saved ? { model: saved, origin: "your Claude settings" } : null
+    });
+    reportNotice(choice.notice, program);
+    model ??= choice.model ?? (requestedModel === null ? startingModel : null);
+    familyEnv = choice.env;
+    const userSettings = settingsFiles[0];
+    if (isInteractive) {
+      const before = readText(userSettings);
+      const offered = new Set(models.map((m) => m.id));
+      const { usedModels } = relay ?? { usedModels: new Set };
+      cleanups.push(() => {
+        const picked = reclaimClaudePick(userSettings, before, (id) => offered.has(id) && (!isClaudeModelId(id) || usedModels.has(id)));
+        if (picked !== undefined) {
+          saveModelPick("claude", picked);
+        }
+      });
+    }
+  }
+  const childEnv = buildChildEnv(process8.env, {
+    baseUrl: relay?.baseUrl ?? baseUrl,
+    token: relay?.token ?? resolved.token,
+    model,
     haikuModel: parsed.haikuModel,
     subagentModel: parsed.subagentModel,
     pinTiers: parsed.pinTiers,
@@ -5702,60 +7795,79 @@ async function main() {
     effort: parsed.effort,
     maxContextTokens: contextWindow.value,
     autoCompactWindow,
-    platform: process7.platform
+    platform: process8.platform
   });
+  const setDefault = (name, value) => {
+    if (!hasEnvKey(childEnv, name, process8.platform)) {
+      setEnvCaseAware(childEnv, name, value, process8.platform);
+    }
+  };
+  for (const [name, value] of Object.entries(familyEnv)) {
+    setDefault(name, value);
+  }
+  if (relay !== null) {
+    for (const name of TOKEN_ENV_VARS) {
+      deleteEnvKeyCaseAware(childEnv, name, process8.platform);
+    }
+    setDefault("CLAUDE_CODE_DISABLE_AGENT_VIEW", "1");
+  }
   let launchArgs = parsed.claudeArgs;
-  let pickerCleanup;
-  if (shouldInjectClaudeModelPicker(parsed.claudeArgs, {
-    env: process7.env,
-    platform: process7.platform,
-    stdinIsTTY: Boolean(process7.stdin.isTTY),
-    stdoutIsTTY: Boolean(process7.stdout.isTTY)
-  })) {
-    const pickerData = await fetchClaudeModelPickerData({
-      baseUrl,
-      token: resolved.token,
-      selectedModel,
-      omitBehavesAs: pickerCapabilities.omitBehavesAs,
-      env: process7.env,
-      platform: process7.platform
-    });
-    if (pickerData !== null) {
-      if (pickerCapabilities.contextTokens !== null) {
-        setEnvCaseAware(childEnv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS", String(pickerCapabilities.contextTokens), process7.platform);
+  if (model !== null && model !== parsed.model) {
+    deleteEnvKeyCaseAware(childEnv, "ANTHROPIC_MODEL", process8.platform);
+    launchArgs = ["--model", model, ...launchArgs];
+  }
+  if (launch.isChat) {
+    const startsOn = model ?? requestedModel;
+    const startsOnId = startsOn === null || startsOn === "default" || claudeAliasFamily(startsOn) ? null : startsOn;
+    const picker = launch.takesSettings && !isModelPickerDisabled() ? buildClaudeModelPickerData(models, {
+      selectedModel: startsOnId,
+      effort: parsed.effort ?? getEnvValue(process8.env, "CLAUDE_CODE_EFFORT_LEVEL", process8.platform),
+      hasContextWindow: Number.parseInt(getEnvValue(childEnv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS", process8.platform) ?? "", 10) > 0,
+      compactDisabled: /^(1|true|yes|on)$/i.test(getEnvValue(process8.env, "DISABLE_COMPACT", process8.platform)?.trim() ?? ""),
+      hasRelay: relay !== null,
+      planNeeded: (id) => planNeededFor(plan, id),
+      priceOf: priceOfModel
+    }) : null;
+    if (picker !== null) {
+      if (picker.contextTokens !== null) {
+        setDefault("CLAUDE_CODE_MAX_CONTEXT_TOKENS", String(picker.contextTokens));
       }
-      if (!hasEnvKey(process7.env, "ANTHROPIC_DEFAULT_MODEL", process7.platform)) {
-        setEnvCaseAware(childEnv, "ANTHROPIC_DEFAULT_MODEL", pickerData.defaultModel, process7.platform);
-      }
-      if (!pickerData.hasClaudeModels && parsed.model === null && !hasEnvKey(process7.env, "ANTHROPIC_MODEL", process7.platform)) {
+      setDefault("ANTHROPIC_DEFAULT_MODEL", picker.defaultModel);
+      if (!picker.hasClaudeModels && startsOnId === null) {
         for (const slotVar of CLAUDE_TIER_ENV_VARS) {
-          if (!hasEnvKey(process7.env, slotVar, process7.platform) && !hasEnvKey(childEnv, slotVar, process7.platform)) {
-            setEnvCaseAware(childEnv, slotVar, pickerData.defaultModel, process7.platform);
-          }
+          setDefault(slotVar, picker.defaultModel);
         }
       }
-      if (isWindowsBatchFile(claudePath, process7.platform)) {
-        const tempPicker = prepareClaudeModelPickerTempFile(pickerData.settingsJson);
-        if (tempPicker !== null) {
-          pickerCleanup = tempPicker.cleanup;
-          launchArgs = ["--settings", tempPicker.filePath, ...parsed.claudeArgs];
-        }
-      } else {
-        launchArgs = ["--settings", pickerData.settingsJson, ...parsed.claudeArgs];
+    }
+    const statusUrl = relay?.statusUrl ?? null;
+    if (statusUrl !== null) {
+      setEnvCaseAware(childEnv, STATUS_URL_ENV, statusUrl, process8.platform);
+    }
+    if (picker !== null || statusUrl !== null) {
+      const settingsJson = JSON.stringify({
+        modelPicker: picker?.modelPicker,
+        statusLine: statusUrl === null ? undefined : CLAUDE_STATUS_LINE
+      });
+      const file = process8.platform === "win32" ? writeTempFile("ccmd-claude-settings-", "settings.json", settingsJson) : null;
+      if (file !== null) {
+        cleanups.push(file.cleanup);
+      }
+      if (file !== null || process8.platform !== "win32") {
+        launchArgs = ["--settings", file?.filePath ?? settingsJson, ...launchArgs];
       }
     }
   }
-  spawnWithSignals(claudePath, launchArgs, childEnv, "claude", program, pickerCleanup);
+  spawnWithSignals(claudePath, launchArgs, childEnv, "claude", program, runCleanups);
 }
-process7.stdout.on("error", (err) => {
+process8.stdout.on("error", (err) => {
   if (err.code === "EPIPE") {
-    process7.exit();
+    process8.exit();
   }
   throw err;
 });
 main().catch((err) => {
   const program = detectProgramName();
-  process7.stderr.write(`${program}: ${err?.message ?? String(err)}
+  process8.stderr.write(`${program}: ${err?.message ?? String(err)}
 `);
-  process7.exitCode = 1;
+  process8.exitCode = 1;
 });

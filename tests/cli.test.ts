@@ -16,15 +16,14 @@ import {
   buildCodexChildEnv,
   buildCodexConfigArgs,
   buildCodexModelCatalogJson,
+  describeCodexLaunch,
   extractCodexRequestedModels,
   formatCodexDryRun,
   hasCodexProfileFlag,
-  prepareCodexModelCatalogFile,
   resolveCodexCustomHeaders,
   resolveCodexExecutable,
   scanCodexConfigConflicts,
   scanCodexNamedProfileFiles,
-  shouldInjectCodexModelCatalog,
   tomlBasicString,
 } from "../src/codex";
 import { generateCompletions } from "../src/completions";
@@ -59,22 +58,20 @@ import {
   shellQuote,
   stripControlChars,
   validateBaseUrl,
+  writeTempFile,
 } from "../src/env";
 import {
+  CLAUDE_BEHAVES_AS_200K,
   CLAUDE_MODEL_PICKER_MAX_OPTIONS,
-  CLAUDE_NON_CLAUDE_BEHAVES_AS,
   buildClaudeModelPickerData,
-  buildClaudeModelPickerSettingsJson,
   buildModelsUrl,
-  fetchClaudeModelPickerData,
-  fetchClaudeModelPickerSettingsJson,
+  describeClaudeLaunch,
+  fetchProviderModels,
   filterModels,
   formatContextLength,
   isModelPickerDisabled,
   orderClaudePickerModels,
-  prepareClaudeModelPickerTempFile,
   runModelsCommand,
-  shouldInjectClaudeModelPicker,
 } from "../src/models";
 import {
   COMMAND_CODE_STUDIO_URL,
@@ -104,6 +101,8 @@ afterAll(() => {
 
 const NODE_BIN = Bun.which("node") ?? "node";
 const IS_WIN = process.platform === "win32";
+// Launches look up models and the plan first; a closed port keeps tests off the network.
+const OFFLINE_BASE_URL = "http://127.0.0.1:9/provider";
 
 function buildTestPath(prefixDirs: readonly string[] = []): string {
   const sysDirs = IS_WIN
@@ -2038,17 +2037,20 @@ describe("models helper", () => {
         id: "openai/gpt-5",
         name: "GPT-5",
         context_length: 256_000,
-        supported_endpoints: ["/chat/completions", "/responses"],
+        supported_endpoints: ["/responses"],
       },
+      { id: "qwen/chat-only", supported_endpoints: ["/chat/completions"] },
     ];
+    // Claude Code reaches Chat Completions models through the relay; Codex cannot.
     expect(
       filterModels([null as unknown as { id: string }, ...sample], "claude").map((m) => m.id),
-    ).toEqual(["claude-sonnet-5-6"]);
-    expect(filterModels(sample, "codex").map((m) => m.id)).toEqual(["openai/gpt-5"]);
-    expect(filterModels(sample, "all").map((m) => m.id)).toEqual([
+    ).toEqual(["claude-sonnet-5-6", "qwen/chat-only"]);
+    expect(filterModels(sample, "codex").map((m) => m.id)).toEqual([
       "claude-sonnet-5-6",
       "openai/gpt-5",
+      "qwen/chat-only",
     ]);
+    expect(filterModels(sample, "all").map((m) => m.id)).toEqual(sample.map((m) => m.id));
     expect(formatContextLength(1_000_000)).toBe("1M");
 
     expect(buildModelsUrl("https://api.commandcode.ai/provider?x=1")).toBe(
@@ -2131,30 +2133,74 @@ describe("models helper", () => {
     ).toEqual(["-", "-", "999", "200k", "999k", "1M", "1M", "1M", "1.5M"]);
   });
 
-  test("Claude /model picker gating follows optional, variadic, and named flag values", () => {
-    const tty = { env: {}, stdinIsTTY: true, stdoutIsTTY: true };
+  test("describeClaudeLaunch follows optional, variadic, and named flag values", () => {
     for (const args of [
       ["--resume", "--settings", "x.json"],
-      ["-r", "-p", "hi"],
       ["-w", "--settings", "x.json"],
-      ["--worktree", "--print"],
-      ["--from-pr", "--print"],
-      ["-w", "feature", "mcp"],
-      ["--allowedTools", "Bash", "Edit", "--print"],
+      ["--settings", "{}"],
+      ["--settings={}"],
+      ["--bare"],
     ]) {
-      expect(shouldInjectClaudeModelPicker(args, tty)).toBe(false);
+      expect(describeClaudeLaunch(args)).toMatchObject({
+        isChat: true,
+        isForeground: true,
+        takesSettings: false,
+      });
+    }
+    // These outlive ccmd, so they cannot use its relay.
+    for (const args of [["--bg"], ["--background", "hi"], ["--cloud"], ["--cloud=x"], ["--desktop"]]) {
+      expect(describeClaudeLaunch(args)).toMatchObject({ isForeground: false, takesSettings: false });
     }
     // Values that happen to match a subcommand name are still values.
     for (const args of [
+      [],
+      ["-p", "hi"],
+      ["-cp", "hi"],
+      ["--print", "hi"],
+      ["-r", "-p", "hi"],
+      ["--worktree", "--print"],
+      ["--from-pr", "--print"],
+      ["--allowedTools", "Bash", "Edit", "--print"],
       ["-n", "auth"],
       ["--name", "doctor"],
       ["--agent", "install"],
       ["--resume", "update"],
       ["--resume"],
       ["--add-dir", "../a", "plugin"],
+      ["--", "hi", "--settings", "x"],
     ]) {
-      expect(shouldInjectClaudeModelPicker(args, tty)).toBe(true);
+      expect(describeClaudeLaunch(args)).toMatchObject({
+        isChat: true,
+        isForeground: true,
+        takesSettings: true,
+      });
     }
+    for (const args of [
+      ["-w", "feature", "mcp"],
+      ["-h"],
+      ["--help"],
+      ["-v"],
+      ["-V"],
+      ["-pv"],
+      ["--version"],
+      ["mcp", "list"],
+      ["auth", "status"],
+      ["doctor"],
+      ["accept-program"],
+      ["--verbose", "doctor"],
+    ]) {
+      expect(describeClaudeLaunch(args).isChat).toBe(false);
+    }
+    expect(describeClaudeLaunch(["-c", "--model", "opus"]).model).toBe("opus");
+    expect(describeClaudeLaunch(["--model=haiku", "-p", "hi"]).model).toBe("haiku");
+    expect(describeClaudeLaunch(["-p", "--", "--model", "x"]).model).toBeNull();
+
+    for (const args of [["-c"], ["--continue", "-p", "hi"], ["-pc", "hi"], ["-cp", "hi"]]) {
+      expect(describeClaudeLaunch(args).resumes).toBe("latest");
+    }
+    expect(describeClaudeLaunch(["--resume", "abc"]).resumes).toBe("abc");
+    expect(describeClaudeLaunch(["--resume=abc"]).resumes).toBe("abc");
+    expect(describeClaudeLaunch(["-p", "hi"]).resumes).toBeNull();
   });
 
   test("Claude /model picker helper orders flagship Claude + non-Claude models, enforces caps, and fails open", async () => {
@@ -2162,55 +2208,6 @@ describe("models helper", () => {
     expect(isModelPickerDisabled({ CCMD_NO_MODEL_PICKER: "1" })).toBe(true);
     expect(isModelPickerDisabled({ CCMD_NO_MODEL_PICKER: "YES" })).toBe(true);
     expect(isModelPickerDisabled({ CCMD_NO_MODEL_PICKER: "0" })).toBe(false);
-
-    expect(
-      shouldInjectClaudeModelPicker([], { env: {}, stdinIsTTY: true, stdoutIsTTY: true }),
-    ).toBe(true);
-    expect(
-      shouldInjectClaudeModelPicker([], { env: {}, stdinIsTTY: false, stdoutIsTTY: true }),
-    ).toBe(false);
-    expect(
-      shouldInjectClaudeModelPicker([], { env: {}, stdinIsTTY: true, stdoutIsTTY: false }),
-    ).toBe(false);
-    expect(
-      shouldInjectClaudeModelPicker([], {
-        env: { CCMD_NO_MODEL_PICKER: "1" },
-        stdinIsTTY: true,
-        stdoutIsTTY: true,
-      }),
-    ).toBe(false);
-    for (const args of [
-      ["-p", "hi"],
-      ["-cp", "hi"],
-      ["--print", "hi"],
-      ["-h"],
-      ["--help"],
-      ["-v"],
-      ["-V"],
-      ["--version"],
-      ["--bare"],
-      ["--bg"],
-      ["--desktop"],
-      ["--settings", "{}"],
-      ["--settings={}"],
-      ["mcp", "list"],
-      ["auth", "status"],
-      ["doctor"],
-      ["accept-program"],
-      ["--verbose", "doctor"],
-    ]) {
-      expect(
-        shouldInjectClaudeModelPicker(args, { env: {}, stdinIsTTY: true, stdoutIsTTY: true }),
-      ).toBe(false);
-    }
-    // Flags after `--` do not suppress injection
-    expect(
-      shouldInjectClaudeModelPicker(["--", "hi", "--settings", "x"], {
-        env: {},
-        stdinIsTTY: true,
-        stdoutIsTTY: true,
-      }),
-    ).toBe(true);
 
     const catalog = [
       { id: "claude-sonnet-5-5", name: "Claude Sonnet 5.5", context_length: 1_000_000, supported_endpoints: ["/messages"] },
@@ -2240,19 +2237,16 @@ describe("models helper", () => {
       "claude-haiku-4-5-20251001",
     ]);
 
-    const jsonData = buildClaudeModelPickerData(catalog, { platform: "linux" });
+    const jsonData = buildClaudeModelPickerData(catalog);
     expect(jsonData).not.toBeNull();
     expect(jsonData?.defaultModel).toBe("claude-opus-5-6");
     expect(jsonData?.hasClaudeModels).toBe(true);
-    const json = buildClaudeModelPickerSettingsJson(catalog, { platform: "linux" });
-    expect(json).toBe(jsonData?.settingsJson ?? null);
-    expect(json).not.toBeNull();
+    const json = JSON.stringify(jsonData);
     const nonClaudeOnly = buildClaudeModelPickerData(
       [
         { id: "deepseek/deepseek-v4-flash", name: "DeepSeek V4 Flash", context_length: 1_000_000, supported_endpoints: ["/messages"] },
         { id: "moonshotai/Kimi-K3", name: "Kimi K3", context_length: 1_000_000, supported_endpoints: ["/messages"] },
       ],
-      { platform: "linux" },
     );
     expect(nonClaudeOnly?.defaultModel).toBe("deepseek/deepseek-v4-flash");
     expect(nonClaudeOnly?.hasClaudeModels).toBe(false);
@@ -2260,9 +2254,11 @@ describe("models helper", () => {
       [
         { id: "deepseek/deepseek-v4-flash", name: "DeepSeek V4 Flash", context_length: 1_000_000, supported_endpoints: ["/messages"] },
       ],
-      { platform: "linux", selectedModel: "moonshotai/Kimi-K3" },
+      { selectedModel: "moonshotai/Kimi-K3" },
     );
-    expect(nonClaudeSelected?.defaultModel).toBe("moonshotai/Kimi-K3");
+    // The Default row must not repeat the model the session was started on.
+    expect(nonClaudeSelected?.defaultModel).toBe("deepseek/deepseek-v4-flash");
+    expect(nonClaudeSelected?.modelPicker.options.map((row) => row.model)).toContain("moonshotai/Kimi-K3");
     expect(nonClaudeSelected?.hasClaudeModels).toBe(false);
     const parsed = JSON.parse(json!) as {
       modelPicker: {
@@ -2274,21 +2270,20 @@ describe("models helper", () => {
     const ds = parsed.modelPicker.options.find((o) => o.model === "deepseek/deepseek-v4-flash");
     expect(ds?.label).toBe("DeepSeek V4 Flash");
     expect(ds?.description).toBe("Command Code · deepseek/deepseek-v4-flash · 1M ctx");
-    expect(ds?.behavesAs).toBe(CLAUDE_NON_CLAUDE_BEHAVES_AS);
+    expect(ds?.behavesAs).toBe(CLAUDE_BEHAVES_AS_200K);
     const opus = parsed.modelPicker.options.find((o) => o.model === "claude-opus-5-6");
     expect(opus?.behavesAs).toBeUndefined();
 
-    // 40-model cap + Windows 6000-byte cap
-    const manyModels = Array.from({ length: 60 }, (_, idx) => ({
+    const manyModels = Array.from({ length: CLAUDE_MODEL_PICKER_MAX_OPTIONS + 20 }, (_, idx) => ({
       id: `vendor/model-${idx}-${"x".repeat(40)}`,
       name: `Model ${idx} ${"L".repeat(70)}`,
       context_length: 1_000_000,
       supported_endpoints: ["/messages"],
     }));
-    expect(orderClaudePickerModels(manyModels).length).toBe(CLAUDE_MODEL_PICKER_MAX_OPTIONS);
-    const winJson = buildClaudeModelPickerSettingsJson(manyModels, { platform: "win32" });
-    expect(winJson).not.toBeNull();
-    expect(Buffer.byteLength(winJson!, "utf8")).toBeLessThanOrEqual(6_000);
+    const many = JSON.stringify({ modelPicker: buildClaudeModelPickerData(manyModels)!.modelPicker });
+    expect(JSON.parse(many).modelPicker.options).toHaveLength(CLAUDE_MODEL_PICKER_MAX_OPTIONS);
+    // Linux refuses a single argument of 128 KiB or more.
+    expect(Buffer.byteLength(many, "utf8")).toBeLessThan(128 * 1024);
 
     // Date-stamped older snapshot must not outrank newer minor version; dot-separated minors sort properly
     const datedCatalog = [
@@ -2308,77 +2303,45 @@ describe("models helper", () => {
     expect(withSelected).toContain("custom/my-pinned-model");
 
     // Temp file helper creates 0o600 file and cleans up
-    const tempPicker = prepareClaudeModelPickerTempFile('{"modelPicker":{"options":[]}}');
-    expect(tempPicker).not.toBeNull();
-    if (tempPicker) {
-      expect(fs.existsSync(tempPicker.filePath)).toBe(true);
+    const temp = writeTempFile("ccmd-test-", "settings.json", "{}");
+    expect(temp).not.toBeNull();
+    if (temp) {
+      expect(fs.readFileSync(temp.filePath, "utf8")).toBe("{}");
       if (!IS_WIN) {
-        expect(fs.statSync(tempPicker.filePath).mode & 0o777).toBe(0o600);
+        expect(fs.statSync(temp.filePath).mode & 0o777).toBe(0o600);
       }
-      tempPicker.cleanup();
-      expect(fs.existsSync(path.dirname(tempPicker.filePath))).toBe(false);
+      temp.cleanup();
+      expect(fs.existsSync(path.dirname(temp.filePath))).toBe(false);
     }
 
     // Fetch passes Bearer + redirect: "error" and fails open on errors / invalid URL
     let seenAuth = "";
     let seenRedirect = "";
-    const fetchedData = await fetchClaudeModelPickerData({
-      baseUrl: DEFAULT_BASE_URL,
-      token: "picker-tok",
-      selectedModel: "deepseek/deepseek-v4-flash",
-      fetchFn: (async (_url, init) => {
-        const hdrs = (init?.headers ?? {}) as Record<string, string>;
-        seenAuth = hdrs.Authorization ?? "";
-        seenRedirect = init?.redirect ?? "";
-        return new Response(JSON.stringify({ data: catalog }), { status: 200 });
-      }) as typeof fetch,
+    const fetchWith = (fetchFn: unknown, baseUrl = DEFAULT_BASE_URL) =>
+      fetchProviderModels({ baseUrl, token: "picker-tok", fetchFn: fetchFn as typeof fetch });
+    const fetched = await fetchWith(async (_url: string, init?: RequestInit) => {
+      seenAuth = ((init?.headers ?? {}) as Record<string, string>).Authorization ?? "";
+      seenRedirect = init?.redirect ?? "";
+      return new Response(JSON.stringify({ data: catalog }), { status: 200 });
     });
     expect(seenAuth).toBe("Bearer picker-tok");
     expect(seenRedirect).toBe("error");
-    expect(fetchedData?.defaultModel).toBe("deepseek/deepseek-v4-flash");
-    expect(fetchedData?.hasClaudeModels).toBe(true);
-    const fetched = await fetchClaudeModelPickerSettingsJson({
-      baseUrl: DEFAULT_BASE_URL,
-      token: "picker-tok",
-      fetchFn: (async (_url, init) => {
-        const hdrs = (init?.headers ?? {}) as Record<string, string>;
-        seenAuth = hdrs.Authorization ?? "";
-        seenRedirect = init?.redirect ?? "";
-        return new Response(JSON.stringify({ data: catalog }), { status: 200 });
-      }) as typeof fetch,
-    });
-    expect(seenAuth).toBe("Bearer picker-tok");
-    expect(seenRedirect).toBe("error");
-    expect(fetched).not.toBeNull();
-
+    expect(fetched?.length).toBe(catalog.length);
     expect(
-      await fetchClaudeModelPickerSettingsJson({
-        baseUrl: "https://user:pw@example.com/provider",
-        fetchFn: (async () => {
-          throw new Error("should not fetch");
-        }) as unknown as typeof fetch,
-      }),
+      await fetchWith(async () => {
+        throw new Error("should not fetch");
+      }, "https://user:pw@example.com/provider"),
     ).toBeNull();
-    expect(
-      await fetchClaudeModelPickerSettingsJson({
-        baseUrl: DEFAULT_BASE_URL,
-        fetchFn: (async () => new Response("err", { status: 500 })) as unknown as typeof fetch,
-      }),
-    ).toBeNull();
-    expect(
-      await fetchClaudeModelPickerSettingsJson({
-        baseUrl: DEFAULT_BASE_URL,
-        fetchFn: (async () => new Response("not-json", { status: 200 })) as unknown as typeof fetch,
-      }),
-    ).toBeNull();
-    expect(
-      await fetchClaudeModelPickerSettingsJson({
-        baseUrl: DEFAULT_BASE_URL,
-        fetchFn: (async () => {
-          throw new Error("network down");
-        }) as unknown as typeof fetch,
-      }),
-    ).toBeNull();
+    for (const respond of [
+      async () => new Response("err", { status: 500 }),
+      async () => new Response("not-json", { status: 200 }),
+      async () => new Response('{"data":"nope"}', { status: 200 }),
+      async () => {
+        throw new Error("network down");
+      },
+    ]) {
+      expect(await fetchWith(respond)).toBeNull();
+    }
   });
 });
 
@@ -2591,7 +2554,7 @@ describe("doctor and completions helpers", () => {
     expect(report.checks.find((c) => c.name === "environment")?.status).toBe("warn");
     expect(report.checks.find((c) => c.name === "settings")?.status).toBe("warn");
     expect(report.checks.find((c) => c.name === "provider")?.detail).toContain(
-      "1 /responses-compatible model(s)",
+      "1 models for Claude Code, 2 for Codex",
     );
     expect(out.join("")).not.toContain("codex-doc-secret");
 
@@ -2901,30 +2864,14 @@ describe("codex launcher helpers & golden fixtures", () => {
     expect(dry).not.toContain("fixture-codex-tok");
   });
 
-  test("Codex /model catalog helpers gate injection, preserve bundled entries, write 0o600 temp file, and clean up", async () => {
-    expect(
-      shouldInjectCodexModelCatalog([], { env: {}, stdinIsTTY: true, stdoutIsTTY: true }),
-    ).toBe(true);
-    expect(
-      shouldInjectCodexModelCatalog(["resume"], { env: {}, stdinIsTTY: true, stdoutIsTTY: true }),
-    ).toBe(true);
-    expect(
-      shouldInjectCodexModelCatalog(["fork"], { env: {}, stdinIsTTY: true, stdoutIsTTY: true }),
-    ).toBe(true);
-    expect(
-      shouldInjectCodexModelCatalog([], { env: {}, stdinIsTTY: false, stdoutIsTTY: true }),
-    ).toBe(false);
-    expect(
-      shouldInjectCodexModelCatalog([], {
-        env: { CCMD_NO_MODEL_PICKER: "1" },
-        stdinIsTTY: true,
-        stdoutIsTTY: true,
-      }),
-    ).toBe(false);
+  test("describeCodexLaunch and the /model catalog preserve bundled entries", () => {
+    for (const args of [[], ["hi"], ["resume"], ["fork"], ["--", "-c", 'model_catalog_json="/tmp/x.json"']]) {
+      expect(describeCodexLaunch(args)).toMatchObject({ isChat: true, isTui: true, takesCatalog: true });
+    }
+    for (const args of [["exec", "hi"], ["e", "hi"], ["review"], ["-C", "/repo", "exec", "hi"]]) {
+      expect(describeCodexLaunch(args)).toMatchObject({ isChat: true, isTui: false, takesCatalog: true });
+    }
     for (const args of [
-      ["exec", "hi"],
-      ["e", "hi"],
-      ["review"],
       ["mcp", "list"],
       ["doctor"],
       ["debug", "models"],
@@ -2932,25 +2879,19 @@ describe("codex launcher helpers & golden fixtures", () => {
       ["--help"],
       ["-V"],
       ["--version"],
+      ["--oss"],
+    ]) {
+      expect(describeCodexLaunch(args).isChat).toBe(false);
+    }
+    for (const args of [
       ["-c", 'model_catalog_json="/tmp/custom.json"'],
       ['-cmodel_catalog_json="/tmp/custom.json"'],
       ['-c=model_catalog_json="/tmp/custom.json"'],
       ["--config", 'model_catalog_json="/tmp/custom.json"'],
       ['--config=model_catalog_json="/tmp/custom.json"'],
-      ["-C", "/repo", "exec", "hi"],
-      ["--oss"],
     ]) {
-      expect(
-        shouldInjectCodexModelCatalog(args, { env: {}, stdinIsTTY: true, stdoutIsTTY: true }),
-      ).toBe(false);
+      expect(describeCodexLaunch(args)).toMatchObject({ isChat: true, takesCatalog: false });
     }
-    expect(
-      shouldInjectCodexModelCatalog(["--", "-c", 'model_catalog_json="/tmp/x.json"'], {
-        env: {},
-        stdinIsTTY: true,
-        stdoutIsTTY: true,
-      }),
-    ).toBe(true);
 
     const bundled = [
       {
@@ -2978,7 +2919,7 @@ describe("codex launcher helpers & golden fixtures", () => {
     ];
 
     const catalogStr = buildCodexModelCatalogJson(provider, bundled, {
-      selectedModel: "custom/my-model",
+      selectedModels: ["custom/my-model", null],
     });
     expect(catalogStr).not.toBeNull();
     const catalog = JSON.parse(catalogStr!) as { models: Array<Record<string, unknown>> };
@@ -2986,6 +2927,7 @@ describe("codex launcher helpers & golden fixtures", () => {
       "gpt-6.3-astra",
       "openai/gpt-5.3-codex",
       "deepseek/deepseek-v4-pro",
+      "claude-opus-5-6",
       "custom/my-model",
     ]);
     expect(catalog.models[0]?.shell_type).toBe("unified_exec");
@@ -2993,7 +2935,7 @@ describe("codex launcher helpers & golden fixtures", () => {
     expect(catalog.models[2]?.display_name).toBe("DeepSeek V4 Pro");
     expect(catalog.models[2]?.base_instructions).toBe("REAL_NATIVE_INSTRUCTIONS");
     expect(catalog.models[2]?.description).toBe("Command Code · deepseek/deepseek-v4-pro · 1M ctx");
-    expect(catalog.models[3]?.visibility).toBe("hide");
+    expect(catalog.models[4]?.visibility).toBe("hide");
     expect(buildCodexModelCatalogJson(provider, [{ slug: "x", visibility: "list" }])).toBeNull();
 
     const cfgArgs = buildCodexConfigArgs({
@@ -3004,58 +2946,6 @@ describe("codex launcher helpers & golden fixtures", () => {
     });
     expect(cfgArgs).toContain('model_catalog_json="/tmp/ccmd-test/catalog.json"');
 
-    let seenAuth = "";
-    let seenRedirect = "";
-    const prepared = await prepareCodexModelCatalogFile({
-      baseUrl: DEFAULT_BASE_URL,
-      token: "codex-cat-tok",
-      codexPath: "/usr/local/bin/codex",
-      readBundledFn: () => bundled,
-      fetchFn: (async (_url: string | URL | Request, init?: RequestInit) => {
-        const hdrs = (init?.headers ?? {}) as Record<string, string>;
-        seenAuth = hdrs.Authorization ?? "";
-        seenRedirect = init?.redirect ?? "";
-        return new Response(JSON.stringify({ data: provider }), { status: 200 });
-      }) as unknown as typeof fetch,
-    });
-    expect(seenAuth).toBe("Bearer codex-cat-tok");
-    expect(seenRedirect).toBe("error");
-    expect(prepared).not.toBeNull();
-    if (prepared !== null) {
-      expect(fs.existsSync(prepared.filePath)).toBe(true);
-      if (!IS_WIN) {
-        expect(fs.statSync(prepared.filePath).mode & 0o777).toBe(0o600);
-      }
-      prepared.cleanup();
-      expect(fs.existsSync(path.dirname(prepared.filePath))).toBe(false);
-    }
-
-    expect(
-      await prepareCodexModelCatalogFile({
-        baseUrl: "https://user:pw@example.com/provider",
-        codexPath: "/usr/local/bin/codex",
-        readBundledFn: () => bundled,
-        fetchFn: (async () => {
-          throw new Error("should not fetch");
-        }) as unknown as typeof fetch,
-      }),
-    ).toBeNull();
-    expect(
-      await prepareCodexModelCatalogFile({
-        baseUrl: DEFAULT_BASE_URL,
-        codexPath: "/usr/local/bin/codex",
-        readBundledFn: () => null,
-        fetchFn: (async () => new Response(JSON.stringify({ data: provider }), { status: 200 })) as unknown as typeof fetch,
-      }),
-    ).toBeNull();
-    expect(
-      await prepareCodexModelCatalogFile({
-        baseUrl: DEFAULT_BASE_URL,
-        codexPath: "/usr/local/bin/codex",
-        readBundledFn: () => bundled,
-        fetchFn: (async () => new Response("err", { status: 500 })) as unknown as typeof fetch,
-      }),
-    ).toBeNull();
   });
 });
 
@@ -3301,6 +3191,7 @@ describe("dist/ccmd.mjs integration (Bun & Node)", () => {
         env: buildTestEnv({
           HOME: fallbackHome,
           USERPROFILE: fallbackHome,
+          COMMAND_CODE_BASE_URL: OFFLINE_BASE_URL,
           COMMAND_CODE_TOKEN: secret,
           EXPECT_TOKEN: secret,
           STUB_EXIT: "42",
@@ -3360,11 +3251,13 @@ describe("dist/ccmd.mjs integration (Bun & Node)", () => {
         {
           env: buildTestEnv(
             {
+              COMMAND_CODE_BASE_URL: OFFLINE_BASE_URL,
               COMMAND_CODE_TOKEN: secret,
               OPENAI_API_KEY: "old-openai-key",
               OPENAI_BASE_URL: "https://old.openai.example",
               CODEX_API_KEY: "old-codex-key",
               COMMAND_CODE_CUSTOM_HEADERS: "x-tenant: real-hdr-value",
+              CCMD_NO_RELAY: "1",
               EXPECT_TOKEN: secret,
               STUB_EXIT: "42",
             },
@@ -3444,6 +3337,7 @@ describe("dist/ccmd.mjs integration (Bun & Node)", () => {
         {
           env: buildTestEnv(
             {
+              COMMAND_CODE_BASE_URL: OFFLINE_BASE_URL,
               COMMAND_CODE_TOKEN: secret,
               OPENAI_API_KEY: "hostile-openai",
               CODEX_API_KEY: "hostile-codex",
@@ -3451,6 +3345,7 @@ describe("dist/ccmd.mjs integration (Bun & Node)", () => {
               OPENAI_IDENTITY_TOKEN_FILE: "/tmp/hostile-id",
               CODEX_EXEC_SERVER_URL: "http://127.0.0.1:9",
               COMMAND_CODE_CUSTOM_HEADERS: "x-tenant: cx-hdr-val",
+              CCMD_NO_RELAY: "1",
               EXPECT_TOKEN: secret,
               STUB_EXIT: "0",
             },
@@ -3471,7 +3366,10 @@ describe("dist/ccmd.mjs integration (Bun & Node)", () => {
 
       // Ambiguous `cxmd claude` warns on stderr; `cxmd -- claude` silences it
       const ambWarn = spawnSync(rt.bin, [DIST_CX_CLI, "claude"], {
-        env: buildTestEnv({ COMMAND_CODE_TOKEN: secret, EXPECT_TOKEN: secret }, [codexStub.dir]),
+        env: buildTestEnv(
+          { COMMAND_CODE_BASE_URL: OFFLINE_BASE_URL, COMMAND_CODE_TOKEN: secret, EXPECT_TOKEN: secret },
+          [codexStub.dir],
+        ),
         encoding: "utf8",
       });
       expect(ambWarn.status).toBe(0);
@@ -3481,11 +3379,14 @@ describe("dist/ccmd.mjs integration (Bun & Node)", () => {
       // (Node and compiled Bun binaries preserve `--`).
       if (rt.name === "node") {
         const ambQuiet = spawnSync(rt.bin, [DIST_CX_CLI, "--", "claude"], {
-          env: buildTestEnv({ COMMAND_CODE_TOKEN: secret, EXPECT_TOKEN: secret }, [codexStub.dir]),
+          env: buildTestEnv(
+          { COMMAND_CODE_BASE_URL: OFFLINE_BASE_URL, COMMAND_CODE_TOKEN: secret, EXPECT_TOKEN: secret },
+          [codexStub.dir],
+        ),
           encoding: "utf8",
         });
         expect(ambQuiet.status).toBe(0);
-        expect(ambQuiet.stderr).not.toContain("warning:");
+        expect(ambQuiet.stderr).not.toContain("forwarded to Codex");
       }
     });
   }

@@ -9,18 +9,38 @@ import {
 } from "./args";
 import { runAuthCommand } from "./auth";
 import {
+  hasClaudeStatusLine,
+  listClaudeSettingsFiles,
+  readConversationModel,
+  readSavedClaudeModel,
+} from "./claude-settings";
+import {
   buildCodexChildEnv,
   buildCodexConfigArgs,
+  buildCodexModelCatalogJson,
+  describeCodexLaunch,
   extractCodexRequestedModels,
+  findCodexDefaultModel,
   formatCodexDryRun,
   formatCodexUsage,
   hasCodexProfileFlag,
-  prepareCodexModelCatalogFile,
+  rankCodexModels,
+  readBundledCodexModelsAsync,
+  readSavedCodexModel,
+  resolveCodexConfigFile,
   resolveCodexCustomHeaders,
   resolveCodexExecutable,
-  shouldInjectCodexModelCatalog,
 } from "./codex";
 import { runCompletionsCommand } from "./completions";
+import {
+  CLAUDE_STATUS_LINE,
+  STATUS_URL_ENV,
+  type StatusLine,
+  createStatusLine,
+  formatUsageCommandHelp,
+  isStatusLineDisabled,
+  runUsageCommand,
+} from "./credits";
 import { runDoctorCommand } from "./doctor";
 import {
   CLAUDE_TIER_ENV_VARS,
@@ -31,6 +51,7 @@ import {
   deleteEnvKeyCaseAware,
   getEnvValue,
   hasEnvKey,
+  isClaudeModelId,
   isWindowsBatchFile,
   isZdrEnabled,
   resolveAutoCompactWindow,
@@ -39,19 +60,46 @@ import {
   resolveClaudeSecureStorageDir,
   resolveContextWindow,
   resolveCustomHeaders,
+  resolveHomeDir,
   setEnvCaseAware,
   stripControlChars,
   validateBaseUrl,
+  writeTempFile,
 } from "./env";
 import {
-  fetchClaudeModelPickerData,
+  readModelPick,
+  readText,
+  reclaimClaudePick,
+  reclaimCodexPick,
+  saveModelPick,
+} from "./model-picks";
+import {
+  LAUNCH_LOOKUP_TIMEOUT_MS,
+  type ModelPrice,
+  type ProviderModel,
+  buildClaudeModelPickerData,
+  claudeAliasFamily,
+  describeClaudeLaunch,
+  fetchProviderModels,
   isClaudeSubcommand,
-  prepareClaudeModelPickerTempFile,
-  resolvePickerCapabilities,
+  isModelPickerDisabled,
   runModelsCommand,
-  shouldInjectClaudeModelPicker,
+  speaksMessages,
+  speaksResponses,
 } from "./models";
-import { formatMissingTokenError, resolveToken } from "./secrets";
+import {
+  type Plan,
+  type PlanLookup,
+  chooseClaudeModels,
+  chooseCodexModel,
+  describeUnavailable,
+  fetchCredits,
+  lookupPlanOrLast,
+  planNeededFor,
+  priceOf,
+} from "./plan";
+import { type Relay, isRelayDisabled, startRelay } from "./relay";
+import { TOKEN_ENV_VARS, formatMissingTokenError, resolveToken } from "./secrets";
 import { formatUsage } from "./usage";
 import { VERSION } from "./version";
 
@@ -158,6 +206,45 @@ function spawnWithSignals(
   });
 }
 
+/** Report problems that would make every request fail, and return the plan if it is known. */
+function reportPlan(lookup: PlanLookup, program: CliProgram): Plan | null {
+  if (lookup.kind === "token-rejected") {
+    process.stderr.write(
+      `${program}: warning: Command Code rejected your token; replace it with \`${program} auth set --open\` or \`cmd login\`.\n`,
+    );
+  }
+  if (lookup.kind !== "ok") {
+    return null;
+  }
+  if (!lookup.plan.hasApiAccess) {
+    process.stderr.write(
+      `${program}: warning: your ${lookup.plan.name} plan has no Provider API access, so Command Code will refuse every request (https://commandcode.ai/docs/provider).\n`,
+    );
+  }
+  return lookup.plan;
+}
+
+function reportNotice(notice: string | null, program: CliProgram): void {
+  if (notice !== null) {
+    process.stderr.write(`${program}: ${stripControlChars(notice)}\n`);
+  }
+}
+
+/** Start a relay that knows the models on offer; null when it is unavailable. */
+function startModelRelay(
+  provider: { baseUrl: string; token: string },
+  models: readonly ProviderModel[] | null,
+  { traits }: PlanLookup,
+  statusLine: StatusLine | null = null,
+): Promise<Relay | null> {
+  return startRelay({
+    ...provider,
+    models: models ?? [],
+    getTraits: (id) => traits.get(id.toLowerCase()) ?? { efforts: [], seesImages: true },
+    statusLine,
+  });
+}
+
 async function main(): Promise<void> {
   const program = detectProgramName();
   const parsed = parseArgs(process.argv.slice(2), { program });
@@ -219,10 +306,54 @@ async function main(): Promise<void> {
       help: parsed.help,
       baseUrl,
       token: resolved?.token ?? null,
+      hasRelay: !isRelayDisabled(),
+      env: process.env,
+      platform: process.platform,
+      lookUpDetails: async () => {
+        const lookup =
+          resolved &&
+          (await lookupPlanOrLast({ baseUrl, token: resolved.token, timeoutMs: 15_000 }));
+        return {
+          planNeeded:
+            lookup?.kind === "ok" && lookup.plan.locked.size > 0
+              ? (model) => planNeededFor(lookup.plan, model)
+              : null,
+          priceOf:
+            lookup !== null && lookup.prices.size > 0 ? (model) => priceOf(lookup, model) : null,
+        };
+      },
+    });
+    process.exitCode = code;
+    return;
+  }
+
+  if (parsed.kind === "usage") {
+    if (parsed.help) {
+      process.stdout.write(formatUsageCommandHelp(program));
+      return;
+    }
+    const guardErr = checkBunDotenvGuard({ env: process.env, platform: process.platform });
+    if (guardErr !== null) {
+      process.stderr.write(`${program}: ${guardErr}\n`);
+      process.exitCode = 1;
+      return;
+    }
+    const resolved = resolveToken({ platform: process.platform, env: process.env });
+    if (resolved === null) {
+      process.stderr.write(
+        formatMissingTokenError(process.platform, process.env, undefined, program),
+      );
+      process.exitCode = 1;
+      return;
+    }
+    process.exitCode = await runUsageCommand({
+      program,
+      json: parsed.json,
+      baseUrl: resolveBaseUrl(process.env, process.platform),
+      token: resolved.token,
       env: process.env,
       platform: process.platform,
     });
-    process.exitCode = code;
     return;
   }
 
@@ -307,6 +438,21 @@ async function main(): Promise<void> {
   }
 
   const zdr = isZdrEnabled(parsed.zdr, process.env, process.platform);
+  const lookupOptions = {
+    baseUrl,
+    token: resolved.token,
+    timeoutMs: LAUNCH_LOOKUP_TIMEOUT_MS,
+    env: process.env,
+    platform: process.platform,
+  };
+
+  const isInteractive = Boolean(process.stdin.isTTY && process.stdout.isTTY);
+  const cleanups: Array<() => void> = [];
+  const runCleanups = (): void => {
+    for (const cleanup of cleanups) {
+      cleanup();
+    }
+  };
 
   if (parsed.kind === "codex") {
     let codexHeaders;
@@ -326,7 +472,12 @@ async function main(): Promise<void> {
       process.stderr.write(ambiguousWarning);
     }
 
-    if (hasCodexProfileFlag(parsed.codexArgs)) {
+    const codexLaunch = describeCodexLaunch(parsed.codexArgs);
+    const forwardedModel = extractCodexRequestedModels(parsed.codexArgs).at(-1) ?? null;
+    const useModelFlag = codexLaunch.isTui && forwardedModel === null;
+    const usesRelay = codexLaunch.isChat && !isRelayDisabled();
+    const hasProfile = hasCodexProfileFlag(parsed.codexArgs);
+    if (hasProfile) {
       process.stderr.write(
         `${program}: warning: -p/--profile layers external Codex config; verify routing with \`${program} doctor\`.\n`,
       );
@@ -340,17 +491,14 @@ async function main(): Promise<void> {
             tokenSource: resolved.source,
             baseUrl,
             model: parsed.model,
+            useModelFlag,
             subagentModel: parsed.subagentModel,
             reviewModel: parsed.reviewModel,
             pinTiers: parsed.pinTiers,
             effort: parsed.effort,
             maxContextTokens: contextWindow.value,
-            modelCatalogNote: shouldInjectCodexModelCatalog(parsed.codexArgs, {
-              env: process.env,
-              platform: process.platform,
-              stdinIsTTY: true,
-              stdoutIsTTY: true,
-            }),
+            relayNote: usesRelay,
+            lookupNote: codexLaunch.isChat,
             headers: codexHeaders,
             codexArgs: parsed.codexArgs,
           }),
@@ -376,52 +524,98 @@ async function main(): Promise<void> {
       return;
     }
 
-    let catalog: { filePath: string; cleanup: () => void } | null = null;
-    if (
-      shouldInjectCodexModelCatalog(parsed.codexArgs, {
-        env: process.env,
-        platform: process.platform,
-        stdinIsTTY: Boolean(process.stdin.isTTY),
-        stdoutIsTTY: Boolean(process.stdout.isTTY),
-      })
-    ) {
-      const selectedModels = [
-        parsed.model,
-        parsed.subagentModel,
-        parsed.reviewModel,
-        ...extractCodexRequestedModels(parsed.codexArgs),
-      ];
-      catalog = await prepareCodexModelCatalogFile({
-        baseUrl,
-        token: resolved.token,
-        codexPath,
-        selectedModels,
-        env: process.env,
-        platform: process.platform,
-      });
+    let model = parsed.model;
+    let catalogPath: string | null = null;
+    let relay: Relay | null = null;
+    if (codexLaunch.isChat) {
+      const [allModels, lookup, bundled] = await Promise.all([
+        fetchProviderModels(lookupOptions),
+        lookupPlanOrLast(lookupOptions),
+        readBundledCodexModelsAsync(codexPath),
+      ]);
+      const plan = reportPlan(lookup, program);
+      if (allModels === null) {
+        reportNotice("warning: could not load Command Code's model list.", program);
+      }
+      relay = usesRelay
+        ? await startModelRelay({ baseUrl, token: resolved.token }, allModels, lookup)
+        : null;
+      if (relay !== null) {
+        cleanups.push(relay.close);
+      }
+      const models = allModels?.filter((m) => relay !== null || speaksResponses(m)) ?? null;
+      if (models !== null && bundled !== null) {
+        const requested = forwardedModel ?? parsed.model;
+        // A profile may bring a model ccmd cannot see, so leave the choice to Codex.
+        const lastPick = hasProfile ? null : readModelPick("codex");
+        const saved = hasProfile ? null : readSavedCodexModel(resolveHomeDir(), process.cwd());
+        const ranked = rankCodexModels(models, bundled).map((entry) => entry.id);
+        // Without the relay, a pick that needs it is out of reach for this launch only.
+        const pick = relay !== null || ranked.includes(lastPick ?? "") ? lastPick : null;
+        const choice = chooseCodexModel({
+          plan,
+          ranked,
+          requested,
+          saved: pick
+            ? { model: pick, origin: "your last pick" }
+            : saved
+              ? { model: saved, origin: "your Codex config" }
+              : null,
+          codexDefault: hasProfile ? null : findCodexDefaultModel(bundled),
+        });
+        reportNotice(choice.notice, program);
+        model ??= choice.model ?? (requested === null ? pick : null);
+        if (isInteractive) {
+          const configFile = resolveCodexConfigFile();
+          const before = readText(configFile);
+          cleanups.push(() => {
+            const picked = reclaimCodexPick(configFile, before, (id) => ranked.includes(id));
+            if (picked !== undefined) {
+              saveModelPick("codex", picked);
+            }
+          });
+        }
+        const catalogJson =
+          codexLaunch.takesCatalog && !isModelPickerDisabled()
+            ? buildCodexModelCatalogJson(models, bundled, {
+                selectedModels: [model, requested, parsed.subagentModel, parsed.reviewModel],
+                planNeeded: (id) => planNeededFor(plan, id),
+                priceOf: (id) => priceOf(lookup, id),
+              })
+            : null;
+        const catalog =
+          catalogJson === null
+            ? null
+            : writeTempFile("ccmd-codex-catalog-", "catalog.json", catalogJson);
+        if (catalog !== null) {
+          catalogPath = catalog.filePath;
+          cleanups.push(catalog.cleanup);
+        }
+      }
     }
 
     let configArgs: string[];
     let childEnv: NodeJS.ProcessEnv;
     try {
       configArgs = buildCodexConfigArgs({
-        baseUrl,
-        model: parsed.model,
+        baseUrl: relay?.baseUrl ?? baseUrl,
+        model,
+        useModelFlag,
         subagentModel: parsed.subagentModel,
         reviewModel: parsed.reviewModel,
         pinTiers: parsed.pinTiers,
         effort: parsed.effort,
         maxContextTokens: contextWindow.value,
-        modelCatalogPath: catalog?.filePath ?? null,
+        modelCatalogPath: catalogPath,
         headers: codexHeaders,
       });
       childEnv = buildCodexChildEnv(process.env, {
-        token: resolved.token,
+        token: relay?.token ?? resolved.token,
         headers: codexHeaders,
         platform: process.platform,
       });
     } catch (err) {
-      catalog?.cleanup();
+      runCleanups();
       process.stderr.write(`${program}: ${(err as Error).message}\n`);
       process.exitCode = 2;
       return;
@@ -433,7 +627,7 @@ async function main(): Promise<void> {
       childEnv,
       "codex",
       program,
-      catalog?.cleanup,
+      runCleanups,
     );
     return;
   }
@@ -462,24 +656,13 @@ async function main(): Promise<void> {
     return;
   }
 
-  const selectedModel =
-    parsed.model ?? getEnvValue(process.env, "ANTHROPIC_MODEL", process.platform) ?? null;
-  const pickerCapabilities = resolvePickerCapabilities({
-    effort:
-      parsed.effort ??
-      getEnvValue(process.env, "CLAUDE_CODE_EFFORT_LEVEL", process.platform) ??
-      null,
-    hasContextWindow:
-      contextWindow.value !== null ||
-      Number.parseInt(
-        getEnvValue(process.env, "CLAUDE_CODE_MAX_CONTEXT_TOKENS", process.platform) ?? "",
-        10,
-      ) > 0,
-    compactDisabled: /^(1|true|yes|on)$/i.test(
-      getEnvValue(process.env, "DISABLE_COMPACT", process.platform)?.trim() ?? "",
-    ),
-  });
-
+  const launch = describeClaudeLaunch(parsed.claudeArgs);
+  const usesRelay = launch.isChat && launch.isForeground && !isRelayDisabled();
+  const requestedModel =
+    launch.model ??
+    parsed.model ??
+    getEnvValue(process.env, "ANTHROPIC_MODEL", process.platform) ??
+    null;
   if (parsed.dryRun) {
     process.stdout.write(
       formatDryRun({
@@ -539,13 +722,8 @@ async function main(): Promise<void> {
           bgClassifier: getEnvValue(process.env, "CLAUDE_CODE_BG_CLASSIFIER_MODEL", process.platform),
         },
         customHeaders,
-        modelPickerNote: shouldInjectClaudeModelPicker(parsed.claudeArgs, {
-          env: process.env,
-          platform: process.platform,
-          stdinIsTTY: true,
-          stdoutIsTTY: true,
-        }),
-        pickerContextTokens: pickerCapabilities.contextTokens,
+        relayNote: usesRelay,
+        lookupNote: launch.isChat,
         claudeArgs: parsed.claudeArgs,
       }),
     );
@@ -562,10 +740,98 @@ async function main(): Promise<void> {
     return;
   }
 
+  let model = parsed.model;
+  let familyEnv: Record<string, string> = {};
+  let models: ProviderModel[] = [];
+  let plan: Plan | null = null;
+  let priceOfModel: (id: string) => ModelPrice | null = () => null;
+  let relay: Relay | null = null;
+  if (launch.isChat) {
+    const [allModels, lookup] = await Promise.all([
+      fetchProviderModels(lookupOptions),
+      lookupPlanOrLast(lookupOptions),
+    ]);
+    plan = reportPlan(lookup, program);
+    priceOfModel = (id) => priceOf(lookup, id);
+    const homeDir = resolveHomeDir();
+    const settingsFiles = listClaudeSettingsFiles(
+      homeDir,
+      process.cwd(),
+      process.env,
+      process.platform,
+    );
+    const statusLine =
+      lookup.kind === "ok" &&
+      launch.takesSettings &&
+      !isStatusLineDisabled() &&
+      !hasClaudeStatusLine(settingsFiles)
+        ? createStatusLine({
+            plan: lookup.plan.name,
+            credits: lookup.credits,
+            fetchCredits: (signal) =>
+              fetchCredits({ ...lookupOptions, orgId: lookup.orgId, signal }),
+          })
+        : null;
+    relay = usesRelay
+      ? await startModelRelay({ baseUrl, token: resolved.token }, allModels, lookup, statusLine)
+      : null;
+    if (relay !== null) {
+      cleanups.push(relay.close);
+    }
+    models = (allModels ?? []).filter((m) => relay !== null || speaksMessages(m));
+    if (allModels === null) {
+      reportNotice("warning: could not load Command Code's model list.", program);
+    }
+
+    if (requestedModel === "default") {
+      saveModelPick("claude", null);
+    }
+    const isUsable = (id: string): boolean =>
+      describeUnavailable(plan, models.map((m) => m.id), id) === null;
+    const conversationModel =
+      launch.resumes && readConversationModel(launch.resumes, homeDir, process.cwd());
+    const lastPick = readModelPick("claude");
+    // Without the relay, a pick that needs it is out of reach for this launch only.
+    const pick = relay !== null || (lastPick && isUsable(lastPick)) ? lastPick : null;
+    const startingModel =
+      conversationModel && isUsable(conversationModel) ? conversationModel : pick;
+    const saved = readSavedClaudeModel(settingsFiles);
+    const choice = chooseClaudeModels({
+      plan,
+      models,
+      requested: requestedModel,
+      saved: startingModel
+        ? { model: startingModel, origin: "your last pick" }
+        : saved
+          ? { model: saved, origin: "your Claude settings" }
+          : null,
+    });
+    reportNotice(choice.notice, program);
+    model ??= choice.model ?? (requestedModel === null ? startingModel : null);
+    familyEnv = choice.env;
+
+    const userSettings = settingsFiles[0]!;
+    if (isInteractive) {
+      const before = readText(userSettings);
+      const offered = new Set(models.map((m) => m.id));
+      const { usedModels } = relay ?? { usedModels: new Set<string>() };
+      cleanups.push(() => {
+        const picked = reclaimClaudePick(
+          userSettings,
+          before,
+          (id) => offered.has(id) && (!isClaudeModelId(id) || usedModels.has(id)),
+        );
+        if (picked !== undefined) {
+          saveModelPick("claude", picked);
+        }
+      });
+    }
+  }
+
   const childEnv = buildChildEnv(process.env, {
-    baseUrl,
-    token: resolved.token,
-    model: parsed.model,
+    baseUrl: relay?.baseUrl ?? baseUrl,
+    token: relay?.token ?? resolved.token,
+    model,
     haikuModel: parsed.haikuModel,
     subagentModel: parsed.subagentModel,
     pinTiers: parsed.pinTiers,
@@ -575,74 +841,90 @@ async function main(): Promise<void> {
     autoCompactWindow,
     platform: process.platform,
   });
+  const setDefault = (name: string, value: string): void => {
+    if (!hasEnvKey(childEnv, name, process.platform)) {
+      setEnvCaseAware(childEnv, name, value, process.platform);
+    }
+  };
+  for (const [name, value] of Object.entries(familyEnv)) {
+    setDefault(name, value);
+  }
+  if (relay !== null) {
+    for (const name of TOKEN_ENV_VARS) {
+      deleteEnvKeyCaseAware(childEnv, name, process.platform);
+    }
+    // A session sent to the background leaves ccmd and can end up on another account.
+    setDefault("CLAUDE_CODE_DISABLE_AGENT_VIEW", "1");
+  }
 
   let launchArgs = parsed.claudeArgs;
-  let pickerCleanup: (() => void) | undefined;
-  if (
-    shouldInjectClaudeModelPicker(parsed.claudeArgs, {
-      env: process.env,
-      platform: process.platform,
-      stdinIsTTY: Boolean(process.stdin.isTTY),
-      stdoutIsTTY: Boolean(process.stdout.isTTY),
-    })
-  ) {
-    const pickerData = await fetchClaudeModelPickerData({
-      baseUrl,
-      token: resolved.token,
-      selectedModel,
-      omitBehavesAs: pickerCapabilities.omitBehavesAs,
-      env: process.env,
-      platform: process.platform,
-    });
-    if (pickerData !== null) {
-      if (pickerCapabilities.contextTokens !== null) {
-        setEnvCaseAware(
-          childEnv,
-          "CLAUDE_CODE_MAX_CONTEXT_TOKENS",
-          String(pickerCapabilities.contextTokens),
-          process.platform,
-        );
+  if (model !== null && model !== parsed.model) {
+    // As a variable, Claude Code would warn that it overrides the user's next pick.
+    deleteEnvKeyCaseAware(childEnv, "ANTHROPIC_MODEL", process.platform);
+    launchArgs = ["--model", model, ...launchArgs];
+  }
+  if (launch.isChat) {
+    // Null when Claude Code decides which model an alias or its default stands for.
+    const startsOn = model ?? requestedModel;
+    const startsOnId =
+      startsOn === null || startsOn === "default" || claudeAliasFamily(startsOn)
+        ? null
+        : startsOn;
+    const picker =
+      launch.takesSettings && !isModelPickerDisabled()
+        ? buildClaudeModelPickerData(models, {
+            selectedModel: startsOnId,
+            effort:
+              parsed.effort ??
+              getEnvValue(process.env, "CLAUDE_CODE_EFFORT_LEVEL", process.platform),
+            hasContextWindow:
+              Number.parseInt(
+                getEnvValue(childEnv, "CLAUDE_CODE_MAX_CONTEXT_TOKENS", process.platform) ?? "",
+                10,
+              ) > 0,
+            compactDisabled: /^(1|true|yes|on)$/i.test(
+              getEnvValue(process.env, "DISABLE_COMPACT", process.platform)?.trim() ?? "",
+            ),
+            hasRelay: relay !== null,
+            planNeeded: (id) => planNeededFor(plan, id),
+            priceOf: priceOfModel,
+          })
+        : null;
+    if (picker !== null) {
+      if (picker.contextTokens !== null) {
+        setDefault("CLAUDE_CODE_MAX_CONTEXT_TOKENS", String(picker.contextTokens));
       }
-      if (!hasEnvKey(process.env, "ANTHROPIC_DEFAULT_MODEL", process.platform)) {
-        setEnvCaseAware(
-          childEnv,
-          "ANTHROPIC_DEFAULT_MODEL",
-          pickerData.defaultModel,
-          process.platform,
-        );
-      }
-      if (
-        !pickerData.hasClaudeModels &&
-        parsed.model === null &&
-        !hasEnvKey(process.env, "ANTHROPIC_MODEL", process.platform)
-      ) {
+      setDefault("ANTHROPIC_DEFAULT_MODEL", picker.defaultModel);
+      if (!picker.hasClaudeModels && startsOnId === null) {
         for (const slotVar of CLAUDE_TIER_ENV_VARS) {
-          if (
-            !hasEnvKey(process.env, slotVar, process.platform) &&
-            !hasEnvKey(childEnv, slotVar, process.platform)
-          ) {
-            setEnvCaseAware(
-              childEnv,
-              slotVar,
-              pickerData.defaultModel,
-              process.platform,
-            );
-          }
+          setDefault(slotVar, picker.defaultModel);
         }
       }
-      if (isWindowsBatchFile(claudePath, process.platform)) {
-        const tempPicker = prepareClaudeModelPickerTempFile(pickerData.settingsJson);
-        if (tempPicker !== null) {
-          pickerCleanup = tempPicker.cleanup;
-          launchArgs = ["--settings", tempPicker.filePath, ...parsed.claudeArgs];
-        }
-      } else {
-        launchArgs = ["--settings", pickerData.settingsJson, ...parsed.claudeArgs];
+    }
+    const statusUrl = relay?.statusUrl ?? null;
+    if (statusUrl !== null) {
+      setEnvCaseAware(childEnv, STATUS_URL_ENV, statusUrl, process.platform);
+    }
+    if (picker !== null || statusUrl !== null) {
+      const settingsJson = JSON.stringify({
+        modelPicker: picker?.modelPicker,
+        statusLine: statusUrl === null ? undefined : CLAUDE_STATUS_LINE,
+      });
+      // Windows limits a command line to 32k characters.
+      const file =
+        process.platform === "win32"
+          ? writeTempFile("ccmd-claude-settings-", "settings.json", settingsJson)
+          : null;
+      if (file !== null) {
+        cleanups.push(file.cleanup);
+      }
+      if (file !== null || process.platform !== "win32") {
+        launchArgs = ["--settings", file?.filePath ?? settingsJson, ...launchArgs];
       }
     }
   }
 
-  spawnWithSignals(claudePath, launchArgs, childEnv, "claude", program, pickerCleanup);
+  spawnWithSignals(claudePath, launchArgs, childEnv, "claude", program, runCleanups);
 }
 
 // A reader such as `head` may close the pipe early; that is not an error.
