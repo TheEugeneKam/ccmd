@@ -7,12 +7,13 @@ Usage:
   ccmd codex [codex-launcher-options] [--] [codex-args...]
   ccmd auth <set|import|status|clear|help>
   ccmd models [--claude|--codex|--all] [--json]
+  ccmd usage [--json]
   ccmd doctor [--claude|--codex] [--offline] [--json]
   ccmd completions <bash|zsh|fish|powershell|pwsh>
 
 Launch Claude Code (\`ccmd\` / \`ccmd claude\`) or OpenAI Codex CLI (\`cxmd\` /
-\`ccmd codex\`) routed through a Command Code subscription. ccmd itself does not
-edit ~/.claude or ~/.codex.
+\`ccmd codex\`) routed through a Command Code subscription, without touching your
+Claude or Codex logins.
 
 Note: ccmd stops parsing its own flags at the first upstream argument, so
 place ccmd options before Claude/Codex arguments. A leading \`--\` is stripped;
@@ -20,7 +21,7 @@ mid-command \`--\` (e.g., \`ccmd mcp add foo -- npx server\`) passes through.
 
 Subcommands:
   claude           Explicit alias for launching Claude Code (same as bare ccmd).
-  codex            Launch OpenAI Codex CLI via /v1/responses (-c overrides only).
+  codex            Launch OpenAI Codex CLI (-c overrides only).
                    Direct shorthand: \`cxmd\`. Run \`cxmd --help\` for options.
   auth set [--open]
                    Store your Command Code token in the OS secret store
@@ -28,15 +29,19 @@ Subcommands:
   auth import      Copy apiKey from ~/.commandcode/auth.json into OS store.
   auth status      Show whether a token is configured (never prints the token).
   auth clear       Remove ccmd's stored token from the OS secret store.
-  models           List /messages (default), /responses (--codex), or --all models.
-  doctor           Diagnose token, CLI binary, env/config, and provider.
+  models           List the models for Claude Code (default) or Codex (--codex),
+                   their prices, and which of them your plan includes.
+  usage            Show your plan, its 5-hour and weekly limits, the credits
+                   left, and what you spent over the last 24 hours.
+  doctor           Diagnose token, plan, CLI binary, env/config, and provider.
   completions      Print shell completions for both ccmd and cxmd.
                    Use \`ccmd -- auth ...\` or \`ccmd -- doctor\` for Claude Code.
 
 Claude Code Options:
   --model <id>     Set ANTHROPIC_MODEL for this run. Non-Claude model IDs
                    automatically pin all model tiers and subagents to <id>.
-                   \`default\` means Claude Code's own default model.
+                   \`default\` starts on the best model your plan includes and
+                   forgets the last model you picked in /model.
   --model=<id>     Same as --model <id>.
   --haiku <id>     Override ANTHROPIC_DEFAULT_HAIKU_MODEL for this run.
   --haiku=<id>     Same as --haiku <id>.
@@ -65,11 +70,17 @@ Claude Code Options:
                    verbatim to \`claude\` (e.g., \`ccmd -- --help\`).
 
 Environment & Host Isolation (Claude Code):
-  ANTHROPIC_BASE_URL      Set from COMMAND_CODE_BASE_URL (default:
-                          https://api.commandcode.ai/provider).
-  ANTHROPIC_AUTH_TOKEN    Set from the resolved Command Code token (Bearer auth).
-                          Note: child processes spawned by Claude Code inherit
-                          this environment variable.
+  Relay                   Sessions go through a relay in the ccmd process, on
+                          127.0.0.1. It adapts requests that Command Code would
+                          reject, and translates for models that only speak Chat
+                          Completions, so Claude Code can use every model.
+                          Off with CCMD_NO_RELAY=1 or when a proxy variable such
+                          as HTTPS_PROXY is set; only models with a /messages
+                          endpoint work then.
+  ANTHROPIC_BASE_URL      The relay, which forwards to COMMAND_CODE_BASE_URL
+                          (default: https://api.commandcode.ai/provider).
+  ANTHROPIC_AUTH_TOKEN    A one-time token that only the relay accepts. Without
+                          the relay, your Command Code token.
   ANTHROPIC_MODEL         Set when --model is supplied (otherwise inherited).
   ANTHROPIC_CUSTOM_HEADERS
                           Cleared from caller env by default; populated only
@@ -78,8 +89,8 @@ Environment & Host Isolation (Claude Code):
   CLAUDE_CODE_MAX_CONTEXT_TOKENS
                           Set only when --context-window or
                           COMMAND_CODE_MAX_CONTEXT_TOKENS is specified, or to
-                          200000 in interactive sessions with xhigh effort
-                          (unless DISABLE_COMPACT is set).
+                          200000 with xhigh effort when models with a window
+                          below 1M are on offer (unless DISABLE_COMPACT is set).
   CLAUDE_CODE_AUTO_COMPACT_WINDOW
                           Set to min(maxContextTokens, 1000000) when >= 100k
                           and unset in the caller environment.
@@ -95,14 +106,23 @@ Environment & Host Isolation (Claude Code):
                           claude.ai MCP servers & feedback/error reporting,
                           sets CLAUDE_CODE_AUTO_MODE_SERVER=0 (if unset), and
                           unsets 39 competing env vars.
-  Interactive /model      In TTY sessions (unless --settings, -p, --bare, or
-                          CCMD_NO_MODEL_PICKER=1 is set), fetches Command Code's
-                          /messages models, sets ANTHROPIC_DEFAULT_MODEL (when
-                          unset) so Row 1 does not show first-party pricing,
-                          and injects inline --settings modelPicker so
-                          non-Claude models appear in /model. Press \`s\` in
-                          /model to switch for this session only without writing
-                          to ~/.claude/settings.json.
+  Plan                    When your plan lacks some models, sets the unset ones
+                          of ANTHROPIC_DEFAULT_{OPUS,FABLE,SONNET,HAIKU}_MODEL to
+                          the closest model it includes, so that aliases work.
+  /model                  Lists every Command Code model through --settings
+                          (unless you pass --settings or --bare, or set
+                          CCMD_NO_MODEL_PICKER=1). Enter remembers the model for
+                          your next ccmd session; when this one ends, ccmd puts
+                          the \`model\` in ~/.claude/settings.json back, so plain
+                          \`claude\` is unaffected. \`s\` switches this session only.
+  Status line             Shows your plan, how much of its 5-hour and weekly limits
+                          is used, the credits left, and the current model. It
+                          takes Command Code some minutes to count a request.
+                          Left out when your Claude Code settings have a
+                          statusLine, with CCMD_NO_STATUS_LINE=1, without the
+                          relay, and on Windows.
+  Background sessions     Off (CLAUDE_CODE_DISABLE_AGENT_VIEW=1 unless you set it):
+                          they outlive ccmd and may run on your Claude login.
 
 Secret Resolution Order:
   1. COMMAND_CODE_TOKEN, COMMAND_CODE_API_KEY, COMMANDCODE_API_KEY, or
@@ -131,9 +151,9 @@ Quick Start:
   ccmd auth set
   ccmd doctor
   ccmd models
-  ccmd --model deepseek/deepseek-v4-flash
+  ccmd --model Qwen/Qwen4-Max
   ccmd claude --model claude-sonnet-5-6
-  cxmd --model gpt-5.3-codex --effort high
-  ccmd codex --model gpt-5.3-codex --effort high
+  cxmd --model gpt-6-luna --effort high
+  ccmd codex --model gpt-6-luna --effort high
 `;
 }

@@ -1,10 +1,10 @@
 import { spawnSync } from "node:child_process";
 import { createHash } from "node:crypto";
-import fs from "node:fs";
 import os from "node:os";
 import path from "node:path";
 import process from "node:process";
 import type { CliProgram, DoctorTarget } from "./args";
+import { listClaudeSettingsFiles, readClaudeSettings } from "./claude-settings";
 import {
   TESTED_MIN_CODEX_VERSION,
   UNSET_CODEX_CHILD_ENV_VARS,
@@ -25,11 +25,19 @@ import {
   stripControlChars,
   validateBaseUrl,
 } from "./env";
-import { type ProviderModel, buildModelsUrl, filterModels } from "./models";
+import {
+  type ProviderModel,
+  buildModelsUrl,
+  filterModels,
+  speaksMessages,
+  speaksResponses,
+} from "./models";
+import { type Plan, lookupPlan, planNeededFor } from "./plan";
+import { isRelayDisabled } from "./relay";
 import { type SecretResolution, resolveToken } from "./secrets";
 
 export interface DoctorCheck {
-  name: "token" | "claude" | "codex" | "environment" | "settings" | "provider";
+  name: "token" | "plan" | "claude" | "codex" | "environment" | "settings" | "provider";
   status: "ok" | "warn" | "fail" | "skipped";
   detail: string;
   remediation?: string;
@@ -46,11 +54,11 @@ export interface DoctorReport {
 export function formatDoctorUsage(program: CliProgram = "ccmd"): string {
   const isCxmd = program === "cxmd";
   const claudeDesc = isCxmd
-    ? "Check Claude Code setup and /messages models."
-    : "Check Claude Code setup and /messages models (default).";
+    ? "Check Claude Code setup and models."
+    : "Check Claude Code setup and models (default).";
   const codexDesc = isCxmd
-    ? "Check Codex CLI setup, config.toml, and /responses models (default)."
-    : "Check Codex CLI setup, config.toml, and /responses models.";
+    ? "Check Codex CLI setup, config.toml, and models (default)."
+    : "Check Codex CLI setup, config.toml, and models.";
   const forwardLabel = isCxmd ? "Codex CLI's" : "Claude Code's";
   return `Usage: ${program} doctor [options]
 
@@ -221,52 +229,13 @@ function isConflictingSettingsEnvKey(key: string): boolean {
   );
 }
 
-function findMainGitRoot(cwd: string): string | null {
-  let dir = path.resolve(cwd);
-  while (!fs.existsSync(path.join(dir, ".git"))) {
-    const parent = path.dirname(dir);
-    if (parent === dir) {
-      return null;
-    }
-    dir = parent;
-  }
-  try {
-    // In a worktree .git is a file: "gitdir: <main>/.git/worktrees/<name>".
-    const link = fs.readFileSync(path.join(dir, ".git"), "utf8");
-    const gitDir = path.resolve(dir, link.replace(/^gitdir:\s*/, "").trim());
-    const common = path.resolve(
-      gitDir,
-      fs.readFileSync(path.join(gitDir, "commondir"), "utf8").trim(),
-    );
-    if (path.basename(common) === ".git") {
-      return path.dirname(common);
-    }
-  } catch {}
-  return dir;
-}
-
 export function scanClaudeSettingsConflicts(
   homeDir: string,
   cwd: string,
   env: NodeJS.ProcessEnv = process.env,
   platform: NodeJS.Platform = process.platform,
 ): string[] {
-  const claudeConfigDir = getEnvValue(env, "CLAUDE_CONFIG_DIR", platform);
-  const userConfigDir =
-    claudeConfigDir && claudeConfigDir.length > 0
-      ? claudeConfigDir
-      : path.join(homeDir, ".claude");
-  // Claude Code reads settings.json from the working directory only, but keeps
-  // settings.local.json at the git root (the main checkout's root in a worktree).
-  const candidates = [
-    path.join(userConfigDir, "settings.json"),
-    path.join(cwd, ".claude", "settings.json"),
-    path.join(cwd, ".claude", "settings.local.json"),
-  ];
-  const gitRoot = platform === "win32" ? null : findMainGitRoot(cwd);
-  if (gitRoot !== null && gitRoot !== path.resolve(homeDir)) {
-    candidates.push(path.join(gitRoot, ".claude", "settings.local.json"));
-  }
+  const candidates = listClaudeSettingsFiles(homeDir, cwd, env, platform);
   if (platform === "darwin") {
     candidates.push("/Library/Application Support/ClaudeCode/managed-settings.json");
   } else if (platform === "linux") {
@@ -288,26 +257,10 @@ export function scanClaudeSettingsConflicts(
     }
     seen.add(dedupKey);
 
-    let raw: string;
-    try {
-      raw = fs.readFileSync(resolved, "utf8");
-    } catch {
+    const obj = readClaudeSettings(resolved);
+    if (obj === null) {
       continue;
     }
-
-    let parsed: unknown;
-    try {
-      // Claude Code accepts a leading UTF-8 BOM.
-      parsed = JSON.parse(raw.replace(/^\uFEFF/, ""));
-    } catch {
-      continue;
-    }
-
-    if (typeof parsed !== "object" || parsed === null || Array.isArray(parsed)) {
-      continue;
-    }
-
-    const obj = parsed as Record<string, unknown>;
     const hits: string[] = [];
     if (
       typeof obj.apiKeyHelper === "string" &&
@@ -343,6 +296,27 @@ export function scanClaudeSettingsConflicts(
   }
 
   return findings;
+}
+
+function describePlan(plan: Plan, offered: readonly ProviderModel[]): DoctorCheck {
+  if (!plan.hasApiAccess) {
+    return {
+      name: "plan",
+      status: "fail",
+      detail: `${plan.name} has no Provider API access, so Command Code refuses every ccmd request`,
+      remediation: "Move to GOAT or higher, or pay as you go: https://commandcode.ai/docs/provider",
+    };
+  }
+  const included = offered.filter((m) => planNeededFor(plan, m.id) === null).length;
+  const name = plan.name ?? "none (pay as you go)";
+  return {
+    name: "plan",
+    status: "ok",
+    detail:
+      included === offered.length
+        ? `${name}; every model is available`
+        : `${name}; ${included} of ${offered.length} models included (\`ccmd models\` marks the rest)`,
+  };
 }
 
 export interface RunDoctorOptions {
@@ -391,6 +365,17 @@ export async function runDoctorCommand(options: RunDoctorOptions): Promise<numbe
   const resolved = (
     options.resolveTokenFn ?? (() => resolveToken({ platform, env, homeDir }))
   )();
+  const lookup =
+    resolved === null || options.offline
+      ? null
+      : await lookupPlan({
+          baseUrl: options.baseUrl,
+          token: resolved.token,
+          timeoutMs: 15_000,
+          env,
+          platform,
+          fetchFn: options.fetchFn,
+        });
   if (resolved === null) {
     checks.push({
       name: "token",
@@ -399,14 +384,25 @@ export async function runDoctorCommand(options: RunDoctorOptions): Promise<numbe
       remediation: `Run \`${program} auth set\` or export COMMAND_CODE_API_KEY.`,
     });
   } else {
-    const fp = tokenFingerprint(resolved.token);
-    checks.push({
-      name: "token",
-      status: "ok",
-      // The provider's model list is public, so a reachable provider does not
-      // prove that this token is accepted.
-      detail: `configured (${stripControlChars(resolved.source)}, sha256:${fp}; presence only, not validated)`,
-    });
+    const fp = `${stripControlChars(resolved.source)}, sha256:${tokenFingerprint(resolved.token)}`;
+    if (lookup?.kind === "token-rejected") {
+      checks.push({
+        name: "token",
+        status: "fail",
+        detail: `rejected by Command Code (${fp})`,
+        remediation: `Run \`${program} auth set --open\` or \`cmd login\` to replace it.`,
+      });
+    } else {
+      // The model list is public, so a reachable provider proves nothing about the token.
+      checks.push({
+        name: "token",
+        status: "ok",
+        detail:
+          lookup?.kind === "ok"
+            ? `accepted by Command Code (${fp})`
+            : `configured (${fp}; presence only, not validated)`,
+      });
+    }
   }
 
   if (target === "codex") {
@@ -599,26 +595,15 @@ export async function runDoctorCommand(options: RunDoctorOptions): Promise<numbe
       Array.isArray((result.payload as { data?: unknown }).data)
     ) {
       const list = (result.payload as { data: ProviderModel[] }).data;
-      let countLabel = "";
-      if (target === "codex") {
-        const respCount = filterModels(list, "codex").length;
-        countLabel = `${respCount} /responses-compatible model(s)`;
-      } else {
-        const msgCount = filterModels(list, "claude").length;
-        const hasResp = list.some(
-          (m) =>
-            typeof m === "object" &&
-            m !== null &&
-            Array.isArray(m.supported_endpoints) &&
-            m.supported_endpoints.includes("/responses"),
-        );
-        if (hasResp) {
-          const respCount = filterModels(list, "codex").length;
-          countLabel = `${msgCount} /messages, ${respCount} /responses model(s)`;
-        } else {
-          countLabel = `${msgCount} /messages-compatible model(s)`;
-        }
+      const hasRelay = !isRelayDisabled(env, platform);
+      const usable = {
+        claude: filterModels(list, "claude").filter((m) => hasRelay || speaksMessages(m)),
+        codex: filterModels(list, "codex").filter((m) => hasRelay || speaksResponses(m)),
+      };
+      if (lookup?.kind === "ok") {
+        checks.push(describePlan(lookup.plan, usable[target]));
       }
+      const countLabel = `${usable.claude.length} models for Claude Code, ${usable.codex.length} for Codex`;
       checks.push({
         name: "provider",
         status: insecureHttp ? "warn" : "ok",

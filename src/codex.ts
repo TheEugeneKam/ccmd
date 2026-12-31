@@ -13,14 +13,17 @@ import {
   parseCustomHeaderLines,
   redactUrlCredentials,
   resolveExecutable,
+  resolveHomeDir,
   setEnvCaseAware,
   shellQuote,
   stripControlChars,
   validateBaseUrl,
 } from "./env";
 import {
+  type ModelPrice,
   type ProviderModel,
   buildModelsUrl,
+  describeModelRow,
   filterModels,
   formatContextLength,
   isModelPickerDisabled,
@@ -33,7 +36,6 @@ export const CODEX_API_KEY_ENV = "CCMD_CODEX_API_KEY";
 export const CODEX_HEADER_ENV_PREFIX = "CCMD_CODEX_SECRET_HEADER_";
 export const LEGACY_CODEX_HEADER_ENV_PREFIX = "CCMD_CODEX_HEADER_";
 export const CODEX_DEAD_CHATGPT_BASE_URL = "http://127.0.0.1:9/backend-api/";
-export const CODEX_MODEL_CATALOG_TIMEOUT_MS = 1_500;
 export const CODEX_BUNDLED_MODELS_TIMEOUT_MS = 3_000;
 export const CODEX_MODEL_CATALOG_MAX_MODELS = 200;
 export const CODEX_MODEL_CATALOG_MAX_BYTES = 8 * 1024 * 1024;
@@ -63,10 +65,8 @@ const CODEX_VALUE_FLAGS = new Set([
   "--remote-auth-token-env",
 ]);
 
-const CODEX_NON_INTERACTIVE_SUBCOMMANDS = new Set([
-  "exec",
-  "e",
-  "review",
+/** Subcommands that manage Codex rather than talk to a model. */
+const CODEX_ADMIN_SUBCOMMANDS = new Set([
   "login",
   "logout",
   "mcp",
@@ -277,6 +277,8 @@ export function resolveCodexCustomHeaders(
 export interface CodexConfigArgsOptions {
   baseUrl: string;
   model: string | null;
+  /** Pass `--model`; interactive Codex warns that `-c model` is deprecated. */
+  useModelFlag?: boolean;
   subagentModel?: string | null;
   reviewModel?: string | null;
   pinTiers?: boolean;
@@ -358,7 +360,11 @@ export function buildCodexConfigArgs(options: CodexConfigArgsOptions): string[] 
   }
 
   if (options.model !== null) {
-    args.push("-c", `model=${tomlBasicString(options.model)}`);
+    args.push(
+      ...(options.useModelFlag
+        ? ["--model", options.model]
+        : ["-c", `model=${tomlBasicString(options.model)}`]),
+    );
   }
   if (options.effort !== undefined && options.effort !== null) {
     args.push("-c", `model_reasoning_effort=${tomlBasicString(options.effort)}`);
@@ -438,12 +444,14 @@ export interface FormatCodexDryRunOptions {
   tokenSource: string;
   baseUrl: string;
   model: string | null;
+  useModelFlag?: boolean;
   subagentModel?: string | null;
   reviewModel?: string | null;
   pinTiers?: boolean;
   effort?: CodexEffortLevel | null;
   maxContextTokens?: number | null;
-  modelCatalogNote?: boolean;
+  relayNote?: boolean;
+  lookupNote?: boolean;
   headers: ResolvedCodexHeaders;
   codexArgs: readonly string[];
 }
@@ -459,9 +467,14 @@ export function formatCodexDryRun(options: FormatCodexDryRunOptions): string {
     `${CODEX_API_KEY_ENV}='<redacted>'`,
     `unset ${[...UNSET_CODEX_CHILD_ENV_VARS, ...TOKEN_ENV_VARS, "COMMAND_CODE_CUSTOM_HEADERS"].join(" ")}`,
   ];
-  if (options.modelCatalogNote) {
+  if (options.relayNote) {
     lines.push(
-      "# interactive /model picker: fetches /v1/models and passes temp model_catalog_json on TTY launch (disable with CCMD_NO_MODEL_PICKER=1)",
+      `# relay: Codex gets a 127.0.0.1 base_url and a one-time token in ${CODEX_API_KEY_ENV} (disable with CCMD_NO_RELAY=1)`,
+    );
+  }
+  if (options.lookupNote) {
+    lines.push(
+      "# on launch: fetches the model list and your plan, passes a temporary model_catalog_json, and sets model when the plan lacks Codex's choice",
     );
   }
 
@@ -472,6 +485,7 @@ export function formatCodexDryRun(options: FormatCodexDryRunOptions): string {
   const configArgs = buildCodexConfigArgs({
     baseUrl: redactUrlCredentials(options.baseUrl),
     model: options.model,
+    useModelFlag: options.useModelFlag,
     subagentModel: options.subagentModel,
     reviewModel: options.reviewModel,
     pinTiers: options.pinTiers,
@@ -533,17 +547,23 @@ export function resolveCodexExecutable(
   return null;
 }
 
+export function resolveCodexConfigFile(
+  homeDir: string = resolveHomeDir(),
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const codexHome = getEnvValue(env, "CODEX_HOME", platform) || path.join(homeDir, ".codex");
+  return path.join(codexHome, "config.toml");
+}
+
 function collectCodexConfigCandidates(
   homeDir: string,
   cwd: string,
   env: NodeJS.ProcessEnv,
   platform: NodeJS.Platform,
 ): string[] {
-  const candidates: string[] = [];
-  const codexHome =
-    getEnvValue(env, "CODEX_HOME", platform) || path.join(homeDir, ".codex");
-  candidates.push(path.join(codexHome, "config.toml"));
-  candidates.push(path.join(codexHome, "managed_config.toml"));
+  const userFile = resolveCodexConfigFile(homeDir, env, platform);
+  const candidates = [userFile, path.join(path.dirname(userFile), "managed_config.toml")];
 
   if (platform !== "win32") {
     candidates.push("/etc/codex/config.toml");
@@ -654,6 +674,77 @@ function splitTomlKv(line: string): { keyPath: string; value: string } | null {
   return null;
 }
 
+/** Yields each `key = value` line with its section, and each section header with no key. */
+function* iterateToml(
+  raw: string,
+): Generator<{ section: string; key: string | null; value: string }> {
+  let section = "";
+  let multilineDelim: '"""' | "'''" | null = null;
+  for (const rawLine of raw.split(/\r?\n/)) {
+    if (multilineDelim !== null) {
+      if (rawLine.includes(multilineDelim)) {
+        multilineDelim = null;
+      }
+      continue;
+    }
+    const trimmed = rawLine.trim();
+    if (trimmed.length === 0 || trimmed.startsWith("#")) {
+      continue;
+    }
+    const headerMatch = /^\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*(?:#.*)?$/.exec(trimmed);
+    if (headerMatch?.[1] !== undefined) {
+      const segments = parseTomlKeySegments(headerMatch[1]);
+      if (segments !== null) {
+        section = segments.join(".");
+        yield { section, key: null, value: "" };
+      }
+      continue;
+    }
+    const kv = splitTomlKv(trimmed);
+    if (kv === null) {
+      continue;
+    }
+    if (kv.value.startsWith('"""') && kv.value.indexOf('"""', 3) === -1) {
+      multilineDelim = '"""';
+    } else if (kv.value.startsWith("'''") && kv.value.indexOf("'''", 3) === -1) {
+      multilineDelim = "'''";
+    }
+    yield { section, key: kv.keyPath, value: kv.value };
+  }
+}
+
+/** The top-level `model` in the config file Codex gives precedence to, if any. */
+export function readSavedCodexModel(
+  homeDir: string,
+  cwd: string,
+  env: NodeJS.ProcessEnv = process.env,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const [user, managed, ...others] = collectCodexConfigCandidates(homeDir, cwd, env, platform);
+  const isSystem = (file: string): boolean => file.startsWith("/etc/codex/");
+  const files = [
+    managed,
+    ...others.filter((file) => !isSystem(file)),
+    user,
+    ...others.filter(isSystem),
+  ];
+  for (const file of files) {
+    let raw: string;
+    try {
+      raw = fs.readFileSync(file ?? "", "utf8");
+    } catch {
+      continue;
+    }
+    for (const { section, key, value } of iterateToml(raw)) {
+      const quoted = /^(?:"[^"]*"|'[^']*')/.exec(value)?.[0];
+      if (section === "" && key === "model" && quoted !== undefined && quoted.length > 2) {
+        return unquoteTomlScalar(quoted);
+      }
+    }
+  }
+  return null;
+}
+
 function scanCodexTomlFiles(
   candidates: readonly string[],
   platform: NodeJS.Platform = process.platform,
@@ -677,28 +768,8 @@ function scanCodexTomlFiles(
     }
 
     const hits = new Set<string>();
-    let section = "";
-    let multilineDelim: '"""' | "'''" | null = null;
-
-    for (const rawLine of raw.split(/\r?\n/)) {
-      if (multilineDelim !== null) {
-        const closeIdx = rawLine.indexOf(multilineDelim);
-        if (closeIdx !== -1) {
-          multilineDelim = null;
-        }
-        continue;
-      }
-      const trimmed = rawLine.trim();
-      if (trimmed.length === 0 || trimmed.startsWith("#")) {
-        continue;
-      }
-      const headerMatch = /^\[{1,2}\s*([^\]]+?)\s*\]{1,2}\s*(?:#.*)?$/.exec(trimmed);
-      if (headerMatch && headerMatch[1] !== undefined) {
-        const segments = parseTomlKeySegments(headerMatch[1]);
-        if (segments === null) {
-          continue;
-        }
-        section = segments.join(".");
+    for (const { section, key } of iterateToml(raw)) {
+      if (key === null) {
         if (
           section === `model_providers.${CODEX_PROVIDER_ID}` ||
           section.startsWith(`model_providers.${CODEX_PROVIDER_ID}.`) ||
@@ -709,19 +780,7 @@ function scanCodexTomlFiles(
         }
         continue;
       }
-
-      const kv = splitTomlKv(trimmed);
-      if (kv === null) {
-        continue;
-      }
-      const key = kv.keyPath;
       const safeKey = stripControlChars(key);
-
-      if (kv.value.startsWith('"""') && kv.value.indexOf('"""', 3) === -1) {
-        multilineDelim = '"""';
-      } else if (kv.value.startsWith("'''") && kv.value.indexOf("'''", 3) === -1) {
-        multilineDelim = "'''";
-      }
 
       if (section === "") {
         if (
@@ -892,30 +951,25 @@ export function extractCodexRequestedModels(codexArgs: readonly string[]): strin
   return models;
 }
 
-export function shouldInjectCodexModelCatalog(
-  codexArgs: readonly string[],
-  options?: {
-    env?: NodeJS.ProcessEnv;
-    platform?: NodeJS.Platform;
-    stdinIsTTY?: boolean;
-    stdoutIsTTY?: boolean;
-  },
-): boolean {
-  const env = options?.env ?? process.env;
-  const platform = options?.platform ?? process.platform;
-  if (isModelPickerDisabled(env, platform)) {
-    return false;
-  }
-  const stdinIsTTY = options?.stdinIsTTY ?? Boolean(process.stdin.isTTY);
-  const stdoutIsTTY = options?.stdoutIsTTY ?? Boolean(process.stdout.isTTY);
-  if (!stdinIsTTY || !stdoutIsTTY) {
-    return false;
-  }
-  const setsCatalog = (expr: string): boolean =>
-    /^\s*(?:"model_catalog_json"|'model_catalog_json'|model_catalog_json)\s*=/.test(
-      expr,
-    );
-  let checkedFirstPositional = false;
+export interface CodexLaunch {
+  /** Talks to a model through ccmd's provider. */
+  isChat: boolean;
+  /** Opens Codex's interface, rather than running `exec` or `review`. */
+  isTui: boolean;
+  /** ccmd may pass its own `model_catalog_json`. */
+  takesCatalog: boolean;
+}
+
+export function describeCodexLaunch(codexArgs: readonly string[]): CodexLaunch {
+  const other: CodexLaunch = {
+    isChat: false,
+    isTui: false,
+    takesCatalog: false,
+  };
+  const setsCatalog = (expr: string | undefined): boolean =>
+    /^\s*(?:"model_catalog_json"|'model_catalog_json'|model_catalog_json)\s*=/.test(expr ?? "");
+  let takesCatalog = true;
+  let command: string | null = null;
   for (let i = 0; i < codexArgs.length; i++) {
     const arg = codexArgs[i];
     if (arg === undefined) {
@@ -937,41 +991,28 @@ export function shouldInjectCodexModelCatalog(
       arg === "--cloud" ||
       arg.startsWith("--cloud=")
     ) {
-      return false;
-    }
-    if (arg === "-c" || arg === "--config") {
-      const next = codexArgs[i + 1];
-      if (next !== undefined && setsCatalog(next)) {
-        return false;
-      }
-      i += 1;
-      continue;
-    }
-    if (arg.startsWith("--config=") && setsCatalog(arg.slice("--config=".length))) {
-      return false;
+      return other;
     }
     if (
-      arg.startsWith("-c") &&
-      arg.length > 2 &&
-      setsCatalog(arg.slice(2).replace(/^=/, ""))
+      ((arg === "-c" || arg === "--config") && setsCatalog(codexArgs[i + 1])) ||
+      (arg.startsWith("--config=") && setsCatalog(arg.slice("--config=".length))) ||
+      (arg.startsWith("-c") && arg.length > 2 && setsCatalog(arg.slice(2).replace(/^=/, "")))
     ) {
-      return false;
+      takesCatalog = false;
     }
     if (CODEX_VALUE_FLAGS.has(arg)) {
       i += 1;
       continue;
     }
-    if (arg.startsWith("-")) {
-      continue;
-    }
-    if (!checkedFirstPositional) {
-      checkedFirstPositional = true;
-      if (CODEX_NON_INTERACTIVE_SUBCOMMANDS.has(arg)) {
-        return false;
-      }
+    if (!arg.startsWith("-")) {
+      command ??= arg;
     }
   }
-  return true;
+  if (command !== null && CODEX_ADMIN_SUBCOMMANDS.has(command)) {
+    return other;
+  }
+  const isTui = command === null || !["exec", "e", "review"].includes(command);
+  return { isChat: true, isTui, takesCatalog };
 }
 
 function parseBundledModelsJson(raw: string): Record<string, unknown>[] | null {
@@ -1130,18 +1171,68 @@ function getBundledPriority(entry: Record<string, unknown>): number {
     : Number.POSITIVE_INFINITY;
 }
 
+function indexBundledModels(
+  bundledModels: readonly Record<string, unknown>[],
+): (id: string) => Record<string, unknown> | undefined {
+  const bySlug = new Map<string, Record<string, unknown>>();
+  for (const entry of bundledModels) {
+    if (typeof entry.slug === "string" && entry.slug.trim().length > 0) {
+      bySlug.set(entry.slug.trim(), entry);
+    }
+  }
+  return (id) => bySlug.get(id) ?? bySlug.get(id.slice(id.indexOf("/") + 1));
+}
+
+/**
+ * The models Codex can use: those it knows in its own order, then free ones, then the rest.
+ * Its menu has no search and shows eight rows at a time, and the provider lists free ones last.
+ */
+export function rankCodexModels(
+  providerModels: readonly ProviderModel[],
+  bundledModels: readonly Record<string, unknown>[],
+): Array<{ id: string; model: ProviderModel }> {
+  const findBundled = indexBundledModels(bundledModels);
+  const seen = new Set<string>();
+  const ranked: Array<{ id: string; model: ProviderModel; order: number }> = [];
+  for (const model of filterModels(providerModels, "codex")) {
+    const id = stripControlChars(typeof model.id === "string" ? model.id : "").trim();
+    if (id.length === 0 || seen.has(id)) {
+      continue;
+    }
+    seen.add(id);
+    const bundled = findBundled(id);
+    const unknownOrder = id.endsWith(":free") ? Number.MAX_VALUE : Number.POSITIVE_INFINITY;
+    ranked.push({
+      id,
+      model,
+      order: bundled === undefined ? unknownOrder : getBundledPriority(bundled),
+    });
+  }
+  // Array.sort is stable, so equal ranks keep the provider's order.
+  return ranked.sort((a, b) => (a.order === b.order ? 0 : a.order - b.order));
+}
+
+/** The model Codex starts on when neither the user nor ccmd chooses one. */
+export function findCodexDefaultModel(
+  bundledModels: readonly Record<string, unknown>[],
+): string | null {
+  const listed = bundledModels.filter((entry) => entry.visibility === "list");
+  const first = listed.sort((a, b) => getBundledPriority(a) - getBundledPriority(b))[0];
+  return typeof first?.slug === "string" ? first.slug : null;
+}
+
 export function buildCodexModelCatalogJson(
   providerModels: readonly ProviderModel[],
   bundledModels: readonly Record<string, unknown>[],
-  options?: { selectedModel?: string | null; selectedModels?: readonly (string | null | undefined)[] },
+  options: {
+    selectedModels?: readonly (string | null | undefined)[];
+    /** The plan a model needs, when the user's does not include it. */
+    planNeeded?: (model: string) => string | null;
+    priceOf?: (model: string) => ModelPrice | null;
+  } = {},
 ): string | null {
-  const bundledBySlug = new Map<string, Record<string, unknown>>();
-  for (const entry of bundledModels) {
-    if (typeof entry.slug === "string" && entry.slug.trim().length > 0) {
-      bundledBySlug.set(entry.slug.trim(), entry);
-    }
-  }
-
+  const planNeeded = options.planNeeded ?? (() => null);
+  const findBundled = indexBundledModels(bundledModels);
   const withInstructions = bundledModels.filter(
     (entry) =>
       typeof entry.base_instructions === "string" &&
@@ -1160,18 +1251,6 @@ export function buildCodexModelCatalogJson(
   if (defaultInstructions === null) {
     return null;
   }
-
-  const findBundled = (id: string): Record<string, unknown> | undefined => {
-    const exact = bundledBySlug.get(id);
-    if (exact !== undefined) {
-      return exact;
-    }
-    const slashIdx = id.indexOf("/");
-    if (slashIdx !== -1) {
-      return bundledBySlug.get(id.slice(slashIdx + 1));
-    }
-    return undefined;
-  };
 
   const toCatalogEntry = (
     id: string,
@@ -1195,10 +1274,12 @@ export function buildCodexModelCatalogJson(
       flooredCtx <= CODEX_MAX_VALID_CONTEXT_TOKENS
         ? flooredCtx
         : undefined;
-    const ctx = formatContextLength(validContextLen);
-    const description = (
-      `Command Code · ${id}` + (ctx !== "-" ? ` · ${ctx} ctx` : "")
-    ).slice(0, 120);
+    const description = describeModelRow({
+      id,
+      context: formatContextLength(validContextLen),
+      needed: planNeeded(id),
+      price: options.priceOf?.(id) ?? null,
+    });
 
     if (bundled !== undefined) {
       const baseInstructions =
@@ -1247,37 +1328,11 @@ export function buildCodexModelCatalogJson(
     };
   };
 
-  const filtered = filterModels(providerModels, "codex");
-  const seen = new Set<string>();
-  const ranked: Array<{
-    model: ProviderModel;
-    id: string;
-    group: number;
-    order: number;
-    index: number;
-  }> = [];
-
-  for (let i = 0; i < filtered.length; i++) {
-    const m = filtered[i];
-    if (!m) {
-      continue;
-    }
-    const id = stripControlChars(typeof m.id === "string" ? m.id : "").trim();
-    if (id.length === 0 || seen.has(id)) {
-      continue;
-    }
-    seen.add(id);
-    const bundled = findBundled(id);
-    ranked.push({
-      model: m,
-      id,
-      group: bundled !== undefined ? 0 : 1,
-      order: bundled !== undefined ? getBundledPriority(bundled) : i,
-      index: i,
-    });
-  }
-
-  ranked.sort((a, b) => a.group - b.group || a.order - b.order || a.index - b.index);
+  const all = rankCodexModels(providerModels, bundledModels);
+  const ranked = [
+    ...all.filter((entry) => planNeeded(entry.id) === null),
+    ...all.filter((entry) => planNeeded(entry.id) !== null),
+  ];
 
   const visibleEntries: Record<string, unknown>[] = ranked
     .slice(0, CODEX_MODEL_CATALOG_MAX_MODELS)
@@ -1293,11 +1348,7 @@ export function buildCodexModelCatalogJson(
 
   const listedSlugs = new Set(visibleEntries.map((e) => String(e.slug)));
   const hiddenEntries: Record<string, unknown>[] = [];
-  const requestedList = [
-    ...(options?.selectedModel ? [options.selectedModel] : []),
-    ...(options?.selectedModels ?? []),
-  ];
-  for (const rawModel of requestedList) {
+  for (const rawModel of options.selectedModels ?? []) {
     const selected = rawModel ? stripControlChars(rawModel).trim() : "";
     if (selected.length === 0 || listedSlugs.has(selected)) {
       continue;
@@ -1326,100 +1377,6 @@ export function buildCodexModelCatalogJson(
   return visibleEntries.length + hiddenEntries.length > 0 ? json : null;
 }
 
-export async function prepareCodexModelCatalogFile(options: {
-  baseUrl: string;
-  token?: string | null;
-  codexPath: string;
-  selectedModel?: string | null;
-  selectedModels?: readonly (string | null | undefined)[];
-  env?: NodeJS.ProcessEnv;
-  platform?: NodeJS.Platform;
-  fetchFn?: typeof fetch;
-  readBundledFn?: (codexPath: string) => Record<string, unknown>[] | null;
-  timeoutMs?: number;
-}): Promise<{ filePath: string; cleanup: () => void } | null> {
-  const env = options.env ?? process.env;
-  const platform = options.platform ?? process.platform;
-  const urlCheck = validateBaseUrl(options.baseUrl, env, platform);
-  if (!urlCheck.ok) {
-    return null;
-  }
-
-  const url = buildModelsUrl(urlCheck.url);
-  const fetchFn = options.fetchFn ?? globalThis.fetch;
-  const headers: Record<string, string> = { Accept: "application/json" };
-  if (options.token) {
-    headers.Authorization = `Bearer ${options.token}`;
-  }
-
-  const bundledAbort = new AbortController();
-  const bundledPromise = options.readBundledFn
-    ? Promise.resolve(options.readBundledFn(options.codexPath))
-    : readBundledCodexModelsAsync(options.codexPath, {
-        env,
-        platform,
-        signal: bundledAbort.signal,
-      });
-
-  const result = await fetchJson({
-    url,
-    headers,
-    timeoutMs: options.timeoutMs ?? CODEX_MODEL_CATALOG_TIMEOUT_MS,
-    fetchFn,
-  });
-  const payload = result.kind === "ok" ? result.payload : null;
-  const data =
-    typeof payload === "object" &&
-    payload !== null &&
-    Array.isArray((payload as { data?: unknown }).data)
-      ? ((payload as { data: ProviderModel[] }).data)
-      : null;
-  if (data === null) {
-    bundledAbort.abort();
-    await bundledPromise;
-    return null;
-  }
-  const bundled = await bundledPromise;
-  if (bundled === null) {
-    return null;
-  }
-
-  const catalogJson = buildCodexModelCatalogJson(data, bundled, {
-    selectedModel: options.selectedModel,
-    selectedModels: options.selectedModels,
-  });
-  if (catalogJson === null) {
-    return null;
-  }
-
-  let tmpDir: string | null = null;
-  try {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ccmd-codex-catalog-"));
-    const filePath = path.join(tmpDir, "catalog.json");
-    fs.writeFileSync(filePath, catalogJson, {
-      encoding: "utf8",
-      mode: 0o600,
-      flag: "wx",
-    });
-    const dirToClean = tmpDir;
-    return {
-      filePath,
-      cleanup: () => {
-        try {
-          fs.rmSync(dirToClean, { recursive: true, force: true });
-        } catch {}
-      },
-    };
-  } catch {
-    if (tmpDir !== null) {
-      try {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-      } catch {}
-    }
-    return null;
-  }
-}
-
 export function formatCodexUsage(
   version: string,
   program: "ccmd" | "cxmd" = "ccmd",
@@ -1432,12 +1389,12 @@ Usage:
   cxmd [options] [--] [codex-args...]
   cxmd auth <set|import|status|clear|help>
   cxmd models [--codex|--claude|--all] [--json]
+  cxmd usage [--json]
   cxmd doctor [--codex|--claude] [--offline] [--json]
   cxmd completions <bash|zsh|fish|powershell|pwsh>
 
-Launch OpenAI Codex CLI routed through Command Code's /v1/responses endpoint
-purely via in-memory \`-c\` overrides. cxmd itself does not edit ~/.codex/config.toml
-or ~/.codex/auth.json. Equivalent to \`ccmd codex\`.
+Launch OpenAI Codex CLI routed through Command Code purely via in-memory
+overrides, without touching your Codex login. Equivalent to \`ccmd codex\`.
 
 Note: cxmd stops parsing its own flags at the first Codex argument, so place
 cxmd options before Codex subcommands or flags. A leading \`--\` is stripped;
@@ -1450,8 +1407,12 @@ Subcommands:
   auth import              Copy apiKey from ~/.commandcode/auth.json into OS store.
   auth status              Show whether a token is configured (never prints it).
   auth clear               Remove ccmd's stored token from the OS secret store.
-  models                   List /responses models (default), --claude, or --all.
-  doctor                   Diagnose Codex setup, config.toml, and API (default:
+  models                   List the models for Codex (default) or Claude Code
+                           (--claude), their prices, and which of them your
+                           plan includes.
+  usage                    Show your plan, its 5-hour and weekly limits, the
+                           credits left, and what you spent over the last 24 hours.
+  doctor                   Diagnose Codex setup, plan, config, and API (default:
                            --codex). Pass --claude to diagnose Claude Code.
   completions              Print shell completions for both ccmd and cxmd.`
     : `ccmd ${version} codex - Route OpenAI Codex CLI through a Command Code subscription
@@ -1460,9 +1421,8 @@ Usage:
   ccmd codex [codex-launcher-options] [--] [codex-args...]
   cxmd [codex-launcher-options] [--] [codex-args...]
 
-Launch Codex CLI routed through Command Code's /v1/responses endpoint purely via
-in-memory \`-c\` overrides. ccmd itself does not edit ~/.codex/config.toml or
-~/.codex/auth.json.
+Launch Codex CLI routed through Command Code purely via in-memory overrides,
+without touching your Codex login.
 \`cxmd\` is the direct shorthand for \`ccmd codex\`.
 
 Note: ccmd stops parsing its own flags at the first Codex argument, so place
@@ -1473,21 +1433,21 @@ mid-command \`--\` (e.g., \`ccmd codex mcp add foo -- npx server\`) passes throu
     ? `Examples:
   cxmd models
   cxmd doctor
-  cxmd --model gpt-5.3-codex --effort high
-  cxmd --model gpt-5.3-codex exec "Explain the current changes"
+  cxmd --model gpt-6-luna --effort high
+  cxmd --model gpt-6-luna exec "Explain the current changes"
   cxmd -- doctor
   cxmd -- --help`
     : `Examples:
   ccmd models --codex
   ccmd doctor --codex
-  ccmd codex --model gpt-5.3-codex --effort high
-  ccmd codex --model gpt-5.3-codex exec "Explain the current changes"
+  ccmd codex --model gpt-6-luna --effort high
+  ccmd codex --model gpt-6-luna exec "Explain the current changes"
   ccmd codex -- --help`;
 
   return `${header}
 
 Options:
-  --model <id>             Set Codex \`model\` (e.g., gpt-5.3-codex).
+  --model <id>             Set Codex \`model\` (e.g., gpt-6-luna).
   --model=<id>             Same as --model <id>.
   --subagent <id>          Set \`agents.default_subagent_model\`.
   --subagent=<id>          Same as --subagent <id>.
@@ -1511,23 +1471,33 @@ Options:
                            args verbatim to \`codex\`.
 
 Environment & Isolation:
-  Provider endpoint        \`<COMMAND_CODE_BASE_URL>/v1\` (default:
-                           https://api.commandcode.ai/provider/v1, wire_api="responses",
-                           supports_websockets=false, requires_openai_auth=false).
-  Secret env var           Sets ${CODEX_API_KEY_ENV} (never passed in argv) and
-                           unsets ${UNSET_CODEX_CHILD_ENV_VARS.length} competing vars:
+  Relay                    Sessions go through a relay in the ccmd process, on
+                           127.0.0.1. It forwards to \`<COMMAND_CODE_BASE_URL>/v1\`
+                           (default: https://api.commandcode.ai/provider/v1) and
+                           translates for Claude and other models without a
+                           /responses endpoint, so Codex can use every model.
+                           Off with CCMD_NO_RELAY=1 or when a proxy variable such
+                           as HTTPS_PROXY is set; only models with a /responses
+                           endpoint work then.
+  Model provider           wire_api="responses", supports_websockets=false,
+                           requires_openai_auth=false.
+  Secret env var           Sets ${CODEX_API_KEY_ENV} (never passed in argv) to a
+                           one-time token that only the relay accepts, or without
+                           the relay to your Command Code token, and unsets ${UNSET_CODEX_CHILD_ENV_VARS.length} competing vars:
                            ${UNSET_CODEX_CHILD_ENV_VARS.join(", ")}.
   Opt-in custom headers    COMMAND_CODE_CUSTOM_HEADERS entries are injected via
                            env_http_headers (${CODEX_HEADER_ENV_PREFIX}*) so values stay
                            out of argv.
-  Interactive /model       In TTY sessions (unless -c / --config model_catalog_json,
-                           non-interactive subcommands, or CCMD_NO_MODEL_PICKER=1
-                           is set), fetches Command Code's /responses models and
-                           passes a temporary model_catalog_json via -c (cleaned
-                           up on exit). Enter in /model makes Codex save the
-                           choice to ~/.codex/config.toml, where plain \`codex\`
-                           uses it too; press \`s\` on the reasoning screen to
-                           switch for this session only.
+  Plan                     When your plan lacks the model Codex would start on,
+                           starts on the first one in Codex's own order that it
+                           includes.
+  /model                   Lists every Command Code model through a temporary
+                           model_catalog_json (unless you set your own, or
+                           CCMD_NO_MODEL_PICKER=1). Enter remembers the model
+                           for your next cxmd session; when this one ends, ccmd
+                           puts \`model\` in ~/.codex/config.toml back, so plain
+                           \`codex\` is unaffected. \`s\` on the reasoning screen
+                           switches this session only.
   Shell commands           Blanks ${CODEX_API_KEY_ENV} and ${CODEX_HEADER_ENV_PREFIX}*
                            in commands Codex runs (shell_environment_policy.set.*).
                            Hooks and notify programs still receive them. Your own

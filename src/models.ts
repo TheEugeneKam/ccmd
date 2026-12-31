@@ -1,6 +1,3 @@
-import fs from "node:fs";
-import os from "node:os";
-import path from "node:path";
 import process from "node:process";
 import type { CliProgram, ModelsTarget } from "./args";
 import {
@@ -12,9 +9,14 @@ import {
   validateBaseUrl,
 } from "./env";
 
-export const CLAUDE_MODEL_PICKER_TIMEOUT_MS = 2_500;
-export const CLAUDE_MODEL_PICKER_MAX_OPTIONS = 40;
-export const CLAUDE_NON_CLAUDE_BEHAVES_AS = "claude-sonnet-4-6";
+/** Launching waits at most this long for the model list and the plan. */
+export const LAUNCH_LOOKUP_TIMEOUT_MS = 5_000;
+export const CLAUDE_MODEL_PICKER_MAX_OPTIONS = 200;
+
+// `behavesAs` names a model Claude Code knows, for the window and effort levels of one it
+// does not; without it, Claude Code warns about the model and assumes 1M tokens.
+export const CLAUDE_BEHAVES_AS_1M = "claude-opus-4-8";
+export const CLAUDE_BEHAVES_AS_200K = "claude-sonnet-4-6";
 
 const CLAUDE_NON_INTERACTIVE_SUBCOMMANDS = new Set([
   "accept-program",
@@ -50,32 +52,6 @@ const CLAUDE_NON_INTERACTIVE_SUBCOMMANDS = new Set([
   "update",
   "upgrade",
 ]);
-
-// Claude Code assumes 1M tokens for a model it does not know; behavesAs gives 200k.
-export const CLAUDE_BEHAVES_AS_CONTEXT_TOKENS = 200_000;
-
-/**
- * `behavesAs` makes Claude Code treat a non-Claude ID as a model it knows. It then
- * ignores CLAUDE_CODE_MAX_CONTEXT_TOKENS and lowers xhigh effort to high, so leave
- * it out when either was requested. When only xhigh was, declare the window that
- * behavesAs would have implied. Claude models ignore that variable unless
- * DISABLE_COMPACT is set, so do not declare it then.
- */
-export function resolvePickerCapabilities(options: {
-  effort: string | null;
-  hasContextWindow: boolean;
-  compactDisabled: boolean;
-}): { omitBehavesAs: boolean; contextTokens: number | null } {
-  if (options.hasContextWindow) {
-    return { omitBehavesAs: true, contextTokens: null };
-  }
-  const wantsXhigh = options.effort?.trim().toLowerCase() === "xhigh";
-  return {
-    omitBehavesAs: wantsXhigh,
-    contextTokens:
-      wantsXhigh && !options.compactDisabled ? CLAUDE_BEHAVES_AS_CONTEXT_TOKENS : null,
-  };
-}
 
 export function isClaudeSubcommand(arg: string | undefined): boolean {
   return arg !== undefined && CLAUDE_NON_INTERACTIVE_SUBCOMMANDS.has(arg);
@@ -149,9 +125,21 @@ export interface ClaudeModelPickerOption {
 }
 
 export interface ClaudeModelPickerData {
-  settingsJson: string;
+  /** For Claude Code's settings. */
+  modelPicker: { options: ClaudeModelPickerOption[]; replaceBuiltInOptions: true };
+  /** What the picker's Default row runs. */
   defaultModel: string;
   hasClaudeModels: boolean;
+  /** Window to declare for rows without `behavesAs`; Claude Code would assume 1M. */
+  contextTokens: number | null;
+}
+
+/** List price in dollars per million tokens. */
+export interface ModelPrice {
+  input: number;
+  output: number;
+  /** Requests above some context size cost more. */
+  isTiered: boolean;
 }
 
 export interface ProviderModel {
@@ -164,17 +152,18 @@ export interface ProviderModel {
 export function formatModelsUsage(program: CliProgram = "ccmd"): string {
   const isCxmd = program === "cxmd";
   const defaultDesc = isCxmd
-    ? "By default, shows only models compatible with Codex CLI (/responses)."
-    : "By default, shows only models compatible with Claude Code (/messages).";
+    ? "By default, shows the models Codex CLI can use."
+    : "By default, shows the models Claude Code can use.";
   const claudeDesc = isCxmd
-    ? "Show /messages-compatible models for Claude Code."
-    : "Show /messages-compatible models (default).";
+    ? "Show models Claude Code can use."
+    : "Show models Claude Code can use (default).";
   const codexDesc = isCxmd
-    ? "Show /responses-compatible models for Codex CLI (default)."
-    : "Show /responses-compatible models for Codex CLI.";
+    ? "Show models Codex CLI can use (default)."
+    : "Show models Codex CLI can use.";
   return `Usage: ${program} models [options]
 
-List models available from the configured Command Code provider endpoint.
+List models available from the configured Command Code provider endpoint, with
+their list prices.
 ${defaultDesc}
 
 Options:
@@ -203,6 +192,12 @@ export function buildModelsUrl(baseUrl: string): string {
   }
 }
 
+/** The provider APIs each CLI can reach, with the relay translating between them. */
+const USABLE_ENDPOINTS = {
+  claude: ["/messages", "/chat/completions"],
+  codex: ["/responses", "/chat/completions", "/messages"],
+} as const;
+
 export function filterModels(
   models: readonly ProviderModel[],
   target: ModelsTarget,
@@ -219,12 +214,21 @@ export function filterModels(
   if (!hasEndpointMetadata) {
     return objects;
   }
-  const requiredEndpoint = target === "codex" ? "/responses" : "/messages";
   return objects.filter(
     (m) =>
       Array.isArray(m.supported_endpoints) &&
-      m.supported_endpoints.includes(requiredEndpoint),
+      USABLE_ENDPOINTS[target].some((endpoint) => m.supported_endpoints!.includes(endpoint)),
   );
+}
+
+/** Whether Claude Code can use the model without ccmd's relay translating for it. */
+export function speaksMessages(model: ProviderModel): boolean {
+  return model.supported_endpoints?.includes("/messages") ?? true;
+}
+
+/** Whether Codex can use the model without ccmd's relay translating for it. */
+export function speaksResponses(model: ProviderModel): boolean {
+  return model.supported_endpoints?.includes("/responses") ?? true;
 }
 
 export function formatContextLength(n: number | undefined): string {
@@ -242,39 +246,131 @@ export function formatContextLength(n: number | undefined): string {
   return String(n);
 }
 
+function formatPlanNeeded(needed: string | null): string {
+  return needed === null ? "included" : `needs ${needed}`;
+}
+
+function formatRate(dollars: number): string {
+  if (Number.isInteger(dollars)) {
+    return `$${dollars}`;
+  }
+  // Prices such as $0.075 need a third decimal to mean anything.
+  return `$${dollars.toFixed(dollars < 1 && Math.round(dollars * 1_000) % 10 !== 0 ? 3 : 2)}`;
+}
+
+/** Input and output price, e.g. "$0.15/$0.60". */
+export function formatPrice(price: ModelPrice): string {
+  return price.input === 0 && price.output === 0
+    ? "free"
+    : `${price.isTiered ? "from " : ""}${formatRate(price.input)}/${formatRate(price.output)}`;
+}
+
+/** The text beside a model in `/model`, most important first because long texts are cut. */
+export function describeModelRow(options: {
+  id: string;
+  context: string;
+  needed: string | null;
+  price: ModelPrice | null;
+}): string {
+  const { id, context, needed } = options;
+  const price = options.price && formatPrice(options.price);
+  return [
+    needed && `Needs the ${needed} plan`,
+    price && (price === "free" ? price : `${price} per Mtok`),
+    needed === null && price === null ? "Command Code" : null,
+    id,
+    context === "-" ? null : `${context} ctx`,
+  ]
+    .filter((part) => part !== null)
+    .join(" · ")
+    .slice(0, 120);
+}
+
+/** What ccmd can say about a model beyond the provider's list; null where that is unknown. */
+export interface ModelDetails {
+  /** The plan a model needs, when the user's does not include it. */
+  planNeeded: ((model: string) => string | null) | null;
+  priceOf: ((model: string) => ModelPrice | null) | null;
+}
+
 export function formatModelsTable(
   models: readonly ProviderModel[],
   target: ModelsTarget,
   program: CliProgram = "ccmd",
+  { planNeeded, priceOf }: ModelDetails = { planNeeded: null, priceOf: null },
 ): string {
   const filtered = filterModels(models, target);
   if (filtered.length === 0) {
     if (target === "all") {
       return "No models returned by provider.\n";
     }
-    const endpoint = target === "codex" ? "/responses" : "/messages";
-    return `No ${endpoint}-compatible models found (try \`${program} models --all\`).\n`;
+    const cli = target === "codex" ? "Codex CLI" : "Claude Code";
+    return `No models for ${cli} found (try \`${program} models --all\`).\n`;
   }
 
-  const rows = filtered.map((m) => ({
-    id: stripControlChars(typeof m.id === "string" ? m.id : String(m.id ?? "")),
-    ctx: formatContextLength(m.context_length),
-    name: stripControlChars(typeof m.name === "string" ? m.name : ""),
-  }));
-
-  const idWidth = Math.max("MODEL ID".length, ...rows.map((r) => r.id.length));
-  const ctxWidth = Math.max("CONTEXT".length, ...rows.map((r) => r.ctx.length));
-
-  const lines: string[] = [
-    `${"MODEL ID".padEnd(idWidth)}  ${"CONTEXT".padEnd(ctxWidth)}  NAME`,
-    `${"-".repeat(idWidth)}  ${"-".repeat(ctxWidth)}  ----`,
+  const text = (value: unknown): string => stripControlChars(String(value ?? ""));
+  const columns: Array<[title: string, cell: (model: ProviderModel) => string]> = [
+    ["MODEL ID", (m) => text(m.id)],
+    ["CONTEXT", (m) => formatContextLength(m.context_length)],
   ];
-  for (const row of rows) {
+  if (priceOf !== null) {
+    columns.push([
+      "PRICE",
+      (m) => {
+        const price = priceOf(String(m.id));
+        return price === null ? "-" : formatPrice(price);
+      },
+    ]);
+  }
+  if (planNeeded !== null) {
+    columns.push(["PLAN", (m) => formatPlanNeeded(planNeeded(String(m.id)))]);
+  }
+  columns.push(["NAME", (m) => text(m.name)]);
+
+  const cells = columns.map(([title, cell]) => {
+    const values = filtered.map(cell);
+    const width = title === "NAME" ? 4 : Math.max(...[title, ...values].map((v) => v.length));
+    return [title, "-".repeat(width), ...values].map((value) => value.padEnd(width));
+  });
+  const lines = cells[0]!.map((_, row) => cells.map((column) => column[row]).join("  ").trimEnd());
+  if (priceOf !== null) {
     lines.push(
-      `${row.id.padEnd(idWidth)}  ${row.ctx.padEnd(ctxWidth)}  ${row.name}`.trimEnd(),
+      "",
+      'PRICE is the list price of a million input/output tokens; "from" means that long contexts cost more.',
+      `Plans count some models at more than list price: \`${program} usage\` shows what you really spent.`,
     );
   }
   return lines.join("\n") + "\n";
+}
+
+function readModelList(payload: unknown): ProviderModel[] | null {
+  const data =
+    typeof payload === "object" && payload !== null
+      ? (payload as { data?: unknown }).data
+      : undefined;
+  return Array.isArray(data) ? (data as ProviderModel[]) : null;
+}
+
+/** The provider's model list for a launch, or null when it is unavailable. */
+export async function fetchProviderModels(options: {
+  baseUrl: string;
+  token: string;
+  timeoutMs?: number;
+  env?: NodeJS.ProcessEnv;
+  platform?: NodeJS.Platform;
+  fetchFn?: typeof fetch;
+}): Promise<ProviderModel[] | null> {
+  const urlCheck = validateBaseUrl(options.baseUrl, options.env, options.platform);
+  if (!urlCheck.ok) {
+    return null;
+  }
+  const result = await fetchJson({
+    url: buildModelsUrl(urlCheck.url),
+    headers: { Accept: "application/json", Authorization: `Bearer ${options.token}` },
+    timeoutMs: options.timeoutMs ?? LAUNCH_LOOKUP_TIMEOUT_MS,
+    fetchFn: options.fetchFn,
+  });
+  return result.kind === "ok" ? readModelList(result.payload) : null;
 }
 
 export async function runModelsCommand(options: {
@@ -284,9 +380,12 @@ export async function runModelsCommand(options: {
   help: boolean;
   baseUrl: string;
   token?: string | null;
+  /** False when launches cannot translate, which leaves models that speak the CLI's own API. */
+  hasRelay?: boolean;
   env?: NodeJS.ProcessEnv;
   platform?: NodeJS.Platform;
   fetchFn?: typeof fetch;
+  lookUpDetails?: () => Promise<ModelDetails>;
   stdout?: (text: string) => void;
   stderr?: (text: string) => void;
 }): Promise<number> {
@@ -317,7 +416,10 @@ export async function runModelsCommand(options: {
     headers.Authorization = `Bearer ${options.token}`;
   }
 
-  const result = await fetchJson({ url, headers, timeoutMs: 15_000, fetchFn });
+  const [result, details] = await Promise.all([
+    fetchJson({ url, headers, timeoutMs: 15_000, fetchFn }),
+    options.json ? undefined : options.lookUpDetails?.(),
+  ]);
   if (result.kind !== "ok") {
     const detail =
       result.kind === "http"
@@ -328,27 +430,25 @@ export async function runModelsCommand(options: {
     );
     return 1;
   }
-  const payload = result.payload;
-
-  const data =
-    typeof payload === "object" &&
-    payload !== null &&
-    Array.isArray((payload as { data?: unknown }).data)
-      ? ((payload as { data: ProviderModel[] }).data)
-      : null;
-
-  if (data === null) {
+  const listed = readModelList(result.payload);
+  if (listed === null) {
     stderr(`${program}: unexpected response shape from ${safeUrl} (expected { data: [...] })\n`);
     return 1;
   }
+  const { target } = options;
+  const speaksNatively = target === "codex" ? speaksResponses : speaksMessages;
+  const data =
+    options.hasRelay === false && target !== "all"
+      ? filterModels(listed, target).filter(speaksNatively)
+      : listed;
 
   if (options.json) {
-    const filtered = filterModels(data, options.target);
+    const filtered = filterModels(data, target);
     stdout(JSON.stringify({ object: "list", data: filtered }, null, 2) + "\n");
     return 0;
   }
 
-  stdout(formatModelsTable(data, options.target, program));
+  stdout(formatModelsTable(data, target, program, details));
   return 0;
 }
 
@@ -364,25 +464,28 @@ export function isModelPickerDisabled(
   return normalized === "1" || normalized === "true" || normalized === "yes";
 }
 
-export function shouldInjectClaudeModelPicker(
-  claudeArgs: readonly string[],
-  options?: {
-    env?: NodeJS.ProcessEnv;
-    platform?: NodeJS.Platform;
-    stdinIsTTY?: boolean;
-    stdoutIsTTY?: boolean;
-  },
-): boolean {
-  const env = options?.env ?? process.env;
-  const platform = options?.platform ?? process.platform;
-  if (isModelPickerDisabled(env, platform)) {
-    return false;
-  }
-  const stdinIsTTY = options?.stdinIsTTY ?? Boolean(process.stdin.isTTY);
-  const stdoutIsTTY = options?.stdoutIsTTY ?? Boolean(process.stdout.isTTY);
-  if (!stdinIsTTY || !stdoutIsTTY) {
-    return false;
-  }
+export interface ClaudeLaunch {
+  /** Starts or continues a conversation, as opposed to a subcommand, help or version. */
+  isChat: boolean;
+  /** Ends with the ccmd process, so it can depend on ccmd's relay. */
+  isForeground: boolean;
+  /** ccmd may add its own `--settings`. */
+  takesSettings: boolean;
+  /** The value of a `--model` among the arguments forwarded to Claude Code. */
+  model: string | null;
+  /** The conversation it continues: a session ID, or "latest" for the folder's last one. */
+  resumes: string | null;
+}
+
+export function describeClaudeLaunch(claudeArgs: readonly string[]): ClaudeLaunch {
+  const launch: ClaudeLaunch = {
+    isChat: true,
+    isForeground: true,
+    takesSettings: true,
+    model: null,
+    resumes: null,
+  };
+  const other: ClaudeLaunch = { ...launch, isChat: false };
   let checkedFirstPositional = false;
   for (let i = 0; i < claudeArgs.length; i++) {
     const arg = claudeArgs[i];
@@ -393,24 +496,36 @@ export function shouldInjectClaudeModelPicker(
       break;
     }
     if (
-      arg === "-p" ||
-      arg === "--print" ||
-      arg === "-h" ||
       arg === "--help" ||
-      arg === "-v" ||
       arg === "-V" ||
       arg === "--version" ||
-      arg === "--bare" ||
-      arg === "--settings" ||
-      arg.startsWith("--settings=") ||
+      /^-[cphv]*[hv][cphv]*$/.test(arg)
+    ) {
+      return other;
+    }
+    if (
       arg === "--desktop" ||
       arg === "--cloud" ||
       arg.startsWith("--cloud=") ||
       arg === "--bg" ||
-      arg === "--background" ||
-      /^-[cphv]*[phv][cphv]*$/.test(arg)
+      arg === "--background"
     ) {
-      return false;
+      launch.isForeground = false;
+      launch.takesSettings = false;
+    }
+    if (arg === "--bare" || arg === "--settings" || arg.startsWith("--settings=")) {
+      launch.takesSettings = false;
+    }
+    if (arg === "--continue" || /^-p?cp?$/.test(arg)) {
+      launch.resumes = "latest";
+    } else if (arg === "--resume" || arg === "-r") {
+      launch.resumes = claudeArgs[i + 1] ?? null;
+    } else if (arg.startsWith("--resume=")) {
+      launch.resumes = arg.slice("--resume=".length);
+    } else if (arg === "--model") {
+      launch.model = claudeArgs[i + 1] ?? null;
+    } else if (arg.startsWith("--model=")) {
+      launch.model = arg.slice("--model=".length);
     }
     if (CLAUDE_VALUE_FLAGS.has(arg)) {
       i += 1;
@@ -434,14 +549,47 @@ export function shouldInjectClaudeModelPicker(
     if (!checkedFirstPositional) {
       checkedFirstPositional = true;
       if (isClaudeSubcommand(arg)) {
-        return false;
+        return other;
       }
     }
   }
-  return true;
+  return launch;
 }
 
 const CLAUDE_FAMILY_ORDER = ["opus", "fable", "sonnet", "haiku"] as const;
+export type ClaudeFamily = (typeof CLAUDE_FAMILY_ORDER)[number];
+
+/** The family an alias such as `opus` or `sonnet[1m]` stands for; null for model IDs. */
+export function claudeAliasFamily(model: string): ClaudeFamily | null {
+  const alias = model.trim().toLowerCase().replace(/\[1m\]$/, "");
+  if (alias === "best" || alias === "opusplan") {
+    return "opus";
+  }
+  return CLAUDE_FAMILY_ORDER.find((family) => family === alias) ?? null;
+}
+
+/**
+ * What each family alias should run when only `models` are usable: the newest of its
+ * family, or else the best model there is.
+ */
+export function resolveClaudeFamilies(
+  models: readonly ProviderModel[],
+): Record<ClaudeFamily, string> | null {
+  const ordered = orderClaudePickerModels(models);
+  const best = ordered[0]?.id;
+  if (best === undefined) {
+    return null;
+  }
+  const newest = (family: ClaudeFamily): string =>
+    ordered.find((m) => CLAUDE_FAMILY_ORDER[getClaudeFamilyPriority(m.id)] === family)?.id ??
+    best;
+  return {
+    opus: newest("opus"),
+    fable: newest("fable"),
+    sonnet: newest("sonnet"),
+    haiku: newest("haiku"),
+  };
+}
 
 function getClaudeFamilyPriority(id: string): number {
   const normalized = id.trim().toLowerCase().replace(/^anthropic\//, "");
@@ -564,160 +712,73 @@ export function orderClaudePickerModels(
     }
   }
 
-  return combined.slice(0, CLAUDE_MODEL_PICKER_MAX_OPTIONS);
+  return combined;
 }
 
 export function buildClaudeModelPickerData(
   models: readonly ProviderModel[],
-  options?: {
-    platform?: NodeJS.Platform;
+  options: {
     selectedModel?: string | null;
-    omitBehavesAs?: boolean;
-  },
+    /** Effort from a flag or variable. */
+    effort?: string | null;
+    /** The user declared a context window, which Claude Code ignores for models it knows. */
+    hasContextWindow?: boolean;
+    compactDisabled?: boolean;
+    hasRelay?: boolean;
+    /** The plan a model needs, when the user's does not include it. */
+    planNeeded?: (model: string) => string | null;
+    priceOf?: (model: string) => ModelPrice | null;
+  } = {},
 ): ClaudeModelPickerData | null {
-  const ordered = orderClaudePickerModels(models, {
-    selectedModel: options?.selectedModel,
-  });
-  if (ordered.length === 0) {
+  const planNeeded = options.planNeeded ?? (() => null);
+  const selected = stripControlChars(options.selectedModel ?? "").trim();
+  const isIncluded = (m: ProviderModel): boolean =>
+    m.id === selected || planNeeded(m.id) === null;
+  const isLocked = (m: ProviderModel): boolean => !isIncluded(m);
+  const included = orderClaudePickerModels(models.filter(isIncluded), { selectedModel: selected });
+  const best = orderClaudePickerModels(models.filter((m) => planNeeded(m.id) === null))[0];
+  const defaultModel = best?.id ?? included[0]?.id;
+  if (defaultModel === undefined) {
     return null;
   }
+  const listed = new Set(included.map((m) => m.id));
+  const locked = orderClaudePickerModels(models.filter(isLocked)).filter((m) => !listed.has(m.id));
 
-  const hasClaudeModels = ordered.some((m) => isClaudeModelId(m.id));
-  const rows: ClaudeModelPickerOption[] = ordered.map((m) => {
-    const model = stripControlChars(m.id).trim();
-    const rawLabel = stripControlChars(typeof m.name === "string" ? m.name : "").trim();
-    const label = (rawLabel.length > 0 ? rawLabel : model).slice(0, 80);
-    const ctx = formatContextLength(m.context_length);
-    const description = (
-      `Command Code · ${model}` + (ctx !== "-" ? ` · ${ctx} ctx` : "")
-    ).slice(0, 120);
-    const row: ClaudeModelPickerOption = { model, label, description };
-    if (!options?.omitBehavesAs && !isClaudeModelId(model)) {
-      row.behavesAs = CLAUDE_NON_CLAUDE_BEHAVES_AS;
+  let needsWindow = false;
+  const chooseBehavesAs = (m: ProviderModel): string | undefined => {
+    if (isClaudeModelId(m.id) || options.hasContextWindow) {
+      return undefined;
     }
-    return row;
-  });
+    // Claude Code sends `role: "system"` messages for this one, which need the relay.
+    if (options.hasRelay && (m.context_length ?? 0) >= 1_000_000) {
+      return CLAUDE_BEHAVES_AS_1M;
+    }
+    if (options.effort?.trim().toLowerCase() === "xhigh") {
+      // This stand-in would lower xhigh to high.
+      needsWindow = true;
+      return undefined;
+    }
+    return CLAUDE_BEHAVES_AS_200K;
+  };
+  const rows: ClaudeModelPickerOption[] = [...included, ...locked]
+    .slice(0, CLAUDE_MODEL_PICKER_MAX_OPTIONS)
+    .map((m) => {
+      const rawLabel = stripControlChars(typeof m.name === "string" ? m.name : "").trim();
+      const label = (rawLabel.length > 0 ? rawLabel : m.id).slice(0, 80);
+      const description = describeModelRow({
+        id: m.id,
+        context: formatContextLength(m.context_length),
+        needed: planNeeded(m.id),
+        price: options.priceOf?.(m.id) ?? null,
+      });
+      const behavesAs = chooseBehavesAs(m);
+      return { model: m.id, label, description, ...(behavesAs ? { behavesAs } : {}) };
+    });
 
-  const maxBytes = (options?.platform ?? process.platform) === "win32" ? 6_000 : 32_000;
-  let json = JSON.stringify({
+  return {
     modelPicker: { options: rows, replaceBuiltInOptions: true },
-  });
-  while (Buffer.byteLength(json, "utf8") > maxBytes && rows.length > 0) {
-    rows.pop();
-    json = JSON.stringify({
-      modelPicker: { options: rows, replaceBuiltInOptions: true },
-    });
-  }
-  if (rows.length === 0) {
-    return null;
-  }
-  const cleanSelected = options?.selectedModel
-    ? stripControlChars(options.selectedModel).trim()
-    : "";
-  const defaultModel = cleanSelected.length > 0 ? cleanSelected : rows[0]!.model;
-  return { settingsJson: json, defaultModel, hasClaudeModels };
-}
-
-export function buildClaudeModelPickerSettingsJson(
-  models: readonly ProviderModel[],
-  options?: { platform?: NodeJS.Platform; selectedModel?: string | null },
-): string | null {
-  return buildClaudeModelPickerData(models, options)?.settingsJson ?? null;
-}
-
-export function prepareClaudeModelPickerTempFile(
-  pickerJson: string,
-): { filePath: string; cleanup: () => void } | null {
-  let tmpDir: string | null = null;
-  try {
-    tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), "ccmd-claude-picker-"));
-    const filePath = path.join(tmpDir, "settings.json");
-    fs.writeFileSync(filePath, pickerJson, {
-      encoding: "utf8",
-      mode: 0o600,
-      flag: "wx",
-    });
-    const dirToClean = tmpDir;
-    return {
-      filePath,
-      cleanup: () => {
-        try {
-          fs.rmSync(dirToClean, { recursive: true, force: true });
-        } catch {}
-      },
-    };
-  } catch {
-    if (tmpDir !== null) {
-      try {
-        fs.rmSync(tmpDir, { recursive: true, force: true });
-      } catch {}
-    }
-    return null;
-  }
-}
-
-export async function fetchClaudeModelPickerData(options: {
-  baseUrl: string;
-  token?: string | null;
-  selectedModel?: string | null;
-  env?: NodeJS.ProcessEnv;
-  platform?: NodeJS.Platform;
-  fetchFn?: typeof fetch;
-  timeoutMs?: number;
-  omitBehavesAs?: boolean;
-}): Promise<ClaudeModelPickerData | null> {
-  const env = options.env ?? process.env;
-  const platform = options.platform ?? process.platform;
-  const urlCheck = validateBaseUrl(options.baseUrl, env, platform);
-  if (!urlCheck.ok) {
-    return null;
-  }
-
-  const url = buildModelsUrl(urlCheck.url);
-  const fetchFn = options.fetchFn ?? globalThis.fetch;
-  const headers: Record<string, string> = { Accept: "application/json" };
-  if (options.token) {
-    headers.Authorization = `Bearer ${options.token}`;
-  }
-
-  const result = await fetchJson({
-    url,
-    headers,
-    timeoutMs: options.timeoutMs ?? CLAUDE_MODEL_PICKER_TIMEOUT_MS,
-    fetchFn,
-  });
-  if (result.kind !== "ok") {
-    return null;
-  }
-  const payload = result.payload;
-
-  const data =
-    typeof payload === "object" &&
-    payload !== null &&
-    Array.isArray((payload as { data?: unknown }).data)
-      ? ((payload as { data: ProviderModel[] }).data)
-      : null;
-
-  if (data === null) {
-    return null;
-  }
-
-  return buildClaudeModelPickerData(data, {
-    platform,
-    selectedModel: options.selectedModel,
-    omitBehavesAs: options.omitBehavesAs,
-  });
-}
-
-export async function fetchClaudeModelPickerSettingsJson(options: {
-  baseUrl: string;
-  token?: string | null;
-  selectedModel?: string | null;
-  env?: NodeJS.ProcessEnv;
-  platform?: NodeJS.Platform;
-  fetchFn?: typeof fetch;
-  timeoutMs?: number;
-}): Promise<string | null> {
-  const data = await fetchClaudeModelPickerData(options);
-  return data?.settingsJson ?? null;
+    defaultModel,
+    hasClaudeModels: included.some((m) => isClaudeModelId(m.id)),
+    contextTokens: needsWindow && !options.compactDisabled ? 200_000 : null,
+  };
 }

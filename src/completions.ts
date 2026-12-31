@@ -54,7 +54,7 @@ _ccmd_completions() {
   esac
 
   if [[ "$COMP_CWORD" -eq 1 ]]; then
-    COMPREPLY=( $(compgen -W "claude codex auth models doctor completions --model --haiku --subagent --pin-tiers --context-window --effort --reasoning-effort --zdr --dry-run --version -V --help -h --" -- "$cur") )
+    COMPREPLY=( $(compgen -W "claude codex auth models usage doctor completions --model --haiku --subagent --pin-tiers --context-window --effort --reasoning-effort --zdr --dry-run --version -V --help -h --" -- "$cur") )
     return 0
   fi
 
@@ -70,6 +70,9 @@ _ccmd_completions() {
       ;;
     models)
       COMPREPLY=( $(compgen -W "--claude --codex --all --json --help -h" -- "$cur") )
+      ;;
+    usage)
+      COMPREPLY=( $(compgen -W "--json --help -h" -- "$cur") )
       ;;
     doctor)
       COMPREPLY=( $(compgen -W "--claude --codex --offline --json --help -h" -- "$cur") )
@@ -109,7 +112,7 @@ _cxmd_completions() {
   esac
 
   if [[ "$COMP_CWORD" -eq 1 ]]; then
-    COMPREPLY=( $(compgen -W "auth models doctor completions --model --subagent --review-model --pin-tiers --context-window --effort --reasoning-effort --zdr --dry-run --version -V --help -h --" -- "$cur") )
+    COMPREPLY=( $(compgen -W "auth models usage doctor completions --model --subagent --review-model --pin-tiers --context-window --effort --reasoning-effort --zdr --dry-run --version -V --help -h --" -- "$cur") )
     return 0
   fi
 
@@ -125,6 +128,9 @@ _cxmd_completions() {
       ;;
     models)
       COMPREPLY=( $(compgen -W "--codex --claude --all --json --help -h" -- "$cur") )
+      ;;
+    usage)
+      COMPREPLY=( $(compgen -W "--json --help -h" -- "$cur") )
       ;;
     doctor)
       COMPREPLY=( $(compgen -W "--codex --claude --offline --json --help -h" -- "$cur") )
@@ -148,7 +154,8 @@ _ccmd() {
     'claude:Launch Claude Code through Command Code'
     'codex:Launch OpenAI Codex CLI through Command Code (alias: cxmd)'
     'auth:Manage Command Code token in the OS secret store'
-    'models:List /messages or /responses models from provider'
+    'models:List available models'
+    'usage:Show plan limits, credits left and recent spending'
     'doctor:Diagnose token, CLI binary, env/config, and connectivity'
     'completions:Print shell completion script'
   )
@@ -197,7 +204,11 @@ _ccmd() {
       ;;
     models)
       shift words; (( CURRENT-- ))
-      _arguments '--claude[Show /messages models]' '--codex[Show /responses models]' '--all[Show all models]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
+      _arguments '--claude[Show models for Claude Code]' '--codex[Show models for Codex]' '--all[Show all models]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    usage)
+      shift words; (( CURRENT-- ))
+      _arguments '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
       ;;
     doctor)
       shift words; (( CURRENT-- ))
@@ -224,7 +235,8 @@ _cxmd() {
   local -a subcmds codex_opts
   subcmds=(
     'auth:Manage Command Code token in the OS secret store'
-    'models:List /responses models from provider (default)'
+    'models:List available models'
+    'usage:Show plan limits, credits left and recent spending'
     'doctor:Diagnose Codex CLI setup and connectivity (default)'
     'completions:Print shell completion script'
   )
@@ -260,7 +272,11 @@ _cxmd() {
       ;;
     models)
       shift words; (( CURRENT-- ))
-      _arguments '--codex[Show /responses models]' '--claude[Show /messages models]' '--all[Show all models]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
+      _arguments '--codex[Show models for Codex]' '--claude[Show models for Claude Code]' '--all[Show all models]' '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
+      ;;
+    usage)
+      shift words; (( CURRENT-- ))
+      _arguments '--json[Output JSON]' '(-h --help)'{-h,--help}'[Show help]'
       ;;
     doctor)
       shift words; (( CURRENT-- ))
@@ -281,21 +297,22 @@ _cxmd() {
 
     case "fish":
       return `# fish completion for ccmd and cxmd
-set -l subcmds claude codex auth models doctor completions
+set -l subcmds claude codex auth models usage doctor completions
 complete -c ccmd -f -n "not __fish_seen_subcommand_from $subcmds" -a claude -d "Launch Claude Code"
 complete -c ccmd -f -n "not __fish_seen_subcommand_from $subcmds" -a codex -d "Launch Codex CLI (alias: cxmd)"
 complete -c ccmd -f -n "not __fish_seen_subcommand_from $subcmds" -a auth -d "Manage Command Code token"
 complete -c ccmd -f -n "not __fish_seen_subcommand_from $subcmds" -a models -d "List available models"
+complete -c ccmd -f -n "not __fish_seen_subcommand_from $subcmds" -a usage -d "Show plan limits, credits left and recent spending"
 complete -c ccmd -f -n "not __fish_seen_subcommand_from $subcmds" -a doctor -d "Diagnose setup and connectivity"
 complete -c ccmd -f -n "not __fish_seen_subcommand_from $subcmds" -a completions -d "Print shell completions"
 
-set -l non_claude_subcmds codex auth models doctor completions
+set -l non_claude_subcmds codex auth models usage doctor completions
 complete -c ccmd -f -n "__fish_seen_subcommand_from auth; and not __fish_seen_subcommand_from set import status clear help" -a "set import status clear help"
 complete -c ccmd -f -n "__fish_seen_subcommand_from auth; and __fish_seen_subcommand_from set" -l open -d "Open Command Code Studio"
-complete -c ccmd -f -n "__fish_seen_subcommand_from models" -l claude -d "Show /messages models"
-complete -c ccmd -f -n "__fish_seen_subcommand_from models" -l codex -d "Show /responses models"
+complete -c ccmd -f -n "__fish_seen_subcommand_from models" -l claude -d "Show models for Claude Code"
+complete -c ccmd -f -n "__fish_seen_subcommand_from models" -l codex -d "Show models for Codex"
 complete -c ccmd -f -n "__fish_seen_subcommand_from models" -l all -d "Show all models"
-complete -c ccmd -f -n "__fish_seen_subcommand_from models" -l json -d "Output JSON"
+complete -c ccmd -f -n "__fish_seen_subcommand_from models usage" -l json -d "Output JSON"
 complete -c ccmd -f -n "__fish_seen_subcommand_from doctor" -l claude -d "Check Claude Code"
 complete -c ccmd -f -n "__fish_seen_subcommand_from doctor" -l codex -d "Check Codex CLI"
 complete -c ccmd -f -n "__fish_seen_subcommand_from doctor" -l offline -d "Skip provider check"
@@ -324,18 +341,19 @@ complete -c ccmd -f -n "not __fish_seen_subcommand_from $non_claude_subcmds" -l 
 complete -c ccmd -f -s V -l version -d "Show version"
 complete -c ccmd -f -s h -l help -d "Show help"
 
-set -l cxmd_subcmds auth models doctor completions
+set -l cxmd_subcmds auth models usage doctor completions
 complete -c cxmd -f -n "not __fish_seen_subcommand_from $cxmd_subcmds" -a auth -d "Manage Command Code token"
-complete -c cxmd -f -n "not __fish_seen_subcommand_from $cxmd_subcmds" -a models -d "List /responses models (default)"
+complete -c cxmd -f -n "not __fish_seen_subcommand_from $cxmd_subcmds" -a models -d "List available models"
+complete -c cxmd -f -n "not __fish_seen_subcommand_from $cxmd_subcmds" -a usage -d "Show plan limits, credits left and recent spending"
 complete -c cxmd -f -n "not __fish_seen_subcommand_from $cxmd_subcmds" -a doctor -d "Diagnose Codex CLI setup (default)"
 complete -c cxmd -f -n "not __fish_seen_subcommand_from $cxmd_subcmds" -a completions -d "Print shell completions"
 
 complete -c cxmd -f -n "__fish_seen_subcommand_from auth; and not __fish_seen_subcommand_from set import status clear help" -a "set import status clear help"
 complete -c cxmd -f -n "__fish_seen_subcommand_from auth; and __fish_seen_subcommand_from set" -l open -d "Open Command Code Studio"
-complete -c cxmd -f -n "__fish_seen_subcommand_from models" -l codex -d "Show /responses models"
-complete -c cxmd -f -n "__fish_seen_subcommand_from models" -l claude -d "Show /messages models"
+complete -c cxmd -f -n "__fish_seen_subcommand_from models" -l codex -d "Show models for Codex"
+complete -c cxmd -f -n "__fish_seen_subcommand_from models" -l claude -d "Show models for Claude Code"
 complete -c cxmd -f -n "__fish_seen_subcommand_from models" -l all -d "Show all models"
-complete -c cxmd -f -n "__fish_seen_subcommand_from models" -l json -d "Output JSON"
+complete -c cxmd -f -n "__fish_seen_subcommand_from models usage" -l json -d "Output JSON"
 complete -c cxmd -f -n "__fish_seen_subcommand_from doctor" -l codex -d "Check Codex CLI"
 complete -c cxmd -f -n "__fish_seen_subcommand_from doctor" -l claude -d "Check Claude Code"
 complete -c cxmd -f -n "__fish_seen_subcommand_from doctor" -l offline -d "Skip provider check"
@@ -382,6 +400,7 @@ Register-ArgumentCompleter -Native -CommandName ccmd -ScriptBlock {
             switch ($sub) {
                 'auth' { if ($sub2 -eq 'set') { @('--open', '--help', '-h') } else { @('set', 'import', 'status', 'clear', 'help', '--help', '-h') } }
                 'models' { @('--claude', '--codex', '--all', '--json', '--help', '-h') }
+                'usage' { @('--json', '--help', '-h') }
                 'doctor' { @('--claude', '--codex', '--offline', '--json', '--help', '-h') }
                 'completions' { @('bash', 'zsh', 'fish', 'powershell', 'pwsh', '--help', '-h') }
                 'claude' {
@@ -400,7 +419,7 @@ Register-ArgumentCompleter -Native -CommandName ccmd -ScriptBlock {
                 }
                 default {
                     @(
-                        'claude', 'codex', 'auth', 'models', 'doctor', 'completions',
+                        'claude', 'codex', 'auth', 'models', 'usage', 'doctor', 'completions',
                         '--model', '--haiku', '--subagent', '--pin-tiers',
                         '--context-window', '--effort', '--reasoning-effort',
                         '--zdr', '--dry-run', '--version', '-V', '--help', '-h', '--'
@@ -439,11 +458,12 @@ Register-ArgumentCompleter -Native -CommandName cxmd -ScriptBlock {
             switch ($sub) {
                 'auth' { if ($sub2 -eq 'set') { @('--open', '--help', '-h') } else { @('set', 'import', 'status', 'clear', 'help', '--help', '-h') } }
                 'models' { @('--codex', '--claude', '--all', '--json', '--help', '-h') }
+                'usage' { @('--json', '--help', '-h') }
                 'doctor' { @('--codex', '--claude', '--offline', '--json', '--help', '-h') }
                 'completions' { @('bash', 'zsh', 'fish', 'powershell', 'pwsh', '--help', '-h') }
                 default {
                     @(
-                        'auth', 'models', 'doctor', 'completions',
+                        'auth', 'models', 'usage', 'doctor', 'completions',
                         '--model', '--subagent', '--review-model', '--pin-tiers',
                         '--context-window', '--effort', '--reasoning-effort',
                         '--zdr', '--dry-run', '--version', '-V', '--help', '-h', '--'

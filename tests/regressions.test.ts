@@ -50,62 +50,53 @@ const CATALOG = [
 ];
 
 describe("Claude Code launch", () => {
-  test("a requested context window or xhigh effort drops behavesAs for non-Claude models", () => {
-    const resolve = models.resolvePickerCapabilities;
-    const base = { effort: null, hasContextWindow: false, compactDisabled: false };
-    expect(resolve(base)).toEqual({ omitBehavesAs: false, contextTokens: null });
-    expect(resolve({ ...base, effort: "high" }).omitBehavesAs).toBe(false);
-    expect(resolve({ ...base, hasContextWindow: true })).toEqual({
-      omitBehavesAs: true,
-      contextTokens: null,
+  test("non-Claude models keep their window and effort levels", () => {
+    type Options = NonNullable<Parameters<typeof models.buildClaudeModelPickerData>[1]>;
+    const SMALL = "vendor/small";
+    const build = (options: Options) => {
+      const data = models.buildClaudeModelPickerData(
+        [...CATALOG, { id: SMALL, context_length: 256_000, supported_endpoints: ["/messages"] }],
+        options,
+      )!;
+      const rows = data.modelPicker.options as Array<{
+        model: string;
+        behavesAs?: string;
+      }>;
+      const of = (id: string) => rows.find((row) => row.model === id)?.behavesAs;
+      return { big: of(DEEPSEEK), small: of(SMALL), window: data.contextTokens };
+    };
+    const big = models.CLAUDE_BEHAVES_AS_1M;
+    const small = models.CLAUDE_BEHAVES_AS_200K;
+    expect(build({ hasRelay: true })).toEqual({ big, small, window: null });
+    // The 1M stand-in needs messages that only work through the relay.
+    expect(build({})).toEqual({ big: small, small, window: null });
+    // Claude Code ignores a declared window for models it knows.
+    expect(build({ hasRelay: true, hasContextWindow: true, effort: "xhigh" })).toEqual({
+      big: undefined,
+      small: undefined,
+      window: null,
     });
-    // Without a declared window Claude Code would assume 1M for an unknown model.
-    expect(resolve({ ...base, effort: "xhigh" })).toEqual({
-      omitBehavesAs: true,
-      contextTokens: 200_000,
-    });
-    expect(resolve({ ...base, effort: "xhigh", hasContextWindow: true })).toEqual({
-      omitBehavesAs: true,
-      contextTokens: null,
+    // The 200k stand-in has no xhigh; without one Claude Code would assume 1M tokens.
+    expect(build({ hasRelay: true, effort: "xhigh" })).toEqual({
+      big,
+      small: undefined,
+      window: 200_000,
     });
     // With DISABLE_COMPACT the variable would also cap Claude models.
-    expect(resolve({ ...base, effort: "xhigh", compactDisabled: true })).toEqual({
-      omitBehavesAs: true,
-      contextTokens: null,
-    });
-
-    const rows = (omitBehavesAs: boolean) =>
-      models.buildClaudeModelPickerData(CATALOG, { platform: "linux", omitBehavesAs })
-        ?.settingsJson;
-    expect(rows(false)).toContain("behavesAs");
-    expect(rows(true)).not.toContain("behavesAs");
-    expect(rows(true)).toContain(DEEPSEEK);
+    expect(build({ hasRelay: true, effort: "xhigh", compactDisabled: true }).window).toBeNull();
   });
 
-  test("--dry-run shows the xhigh window and an inherited ANTHROPIC_DEFAULT_MODEL", () => {
+  test("--dry-run shows an inherited ANTHROPIC_DEFAULT_MODEL", () => {
     const base = { tokenSource: "env:X", baseUrl: DEFAULT_BASE_URL, model: null, claudeArgs: [] };
-    const dry = formatDryRun({
-      ...base,
-      inheritedDefaultModel: "claude-haiku-4-5",
-      modelPickerNote: true,
-      pickerContextTokens: 200_000,
-    });
-    expect(dry).toContain("ANTHROPIC_DEFAULT_MODEL=claude-haiku-4-5  # (inherited)");
-    expect(dry).toContain("CLAUDE_CODE_MAX_CONTEXT_TOKENS=200000  #");
-    const plain = formatDryRun({ ...base, modelPickerNote: true });
-    expect(plain).not.toContain("ANTHROPIC_DEFAULT_MODEL=");
-    expect(plain).not.toContain("CLAUDE_CODE_MAX_CONTEXT_TOKENS=");
+    expect(formatDryRun({ ...base, inheritedDefaultModel: "claude-haiku-4-5" })).toContain(
+      "ANTHROPIC_DEFAULT_MODEL=claude-haiku-4-5  # (inherited)",
+    );
+    expect(formatDryRun(base)).not.toContain("ANTHROPIC_DEFAULT_MODEL=");
   });
 
   test("Claude subcommands never get picker settings", () => {
     for (const sub of ["daemon", "remote-control", "rc", "self-hosted-runner", "self-hosted-agent-proxy"]) {
-      expect(
-        models.shouldInjectClaudeModelPicker([sub, "status"], {
-          env: {},
-          stdinIsTTY: true,
-          stdoutIsTTY: true,
-        }),
-      ).toBe(false);
+      expect(models.describeClaudeLaunch([sub, "status"]).isChat).toBe(false);
     }
   });
 
@@ -208,7 +199,12 @@ describe("provider requests", () => {
     const { state, fetchFn } = stalled();
     const started = Date.now();
     expect(
-      await models.fetchClaudeModelPickerData({ baseUrl: DEFAULT_BASE_URL, timeoutMs: 100, fetchFn }),
+      await models.fetchProviderModels({
+        baseUrl: DEFAULT_BASE_URL,
+        token: "dummy-token",
+        timeoutMs: 100,
+        fetchFn,
+      }),
     ).toBeNull();
     expect(Date.now() - started).toBeLessThan(2_000);
     expect(state.cancelled).toBe(true);
@@ -249,14 +245,18 @@ describe("provider requests", () => {
   });
 
   test("an HTTP error closes the response body", async () => {
-    let cancelled = false;
-    const body = new ReadableStream({
-      cancel: () => {
-        cancelled = true;
-      },
-    });
-    expect(await providerCheck(async () => new Response(body, { status: 500 }))).toContain("HTTP 500");
-    expect(cancelled).toBe(true);
+    let open = 0;
+    const respond = async () => {
+      open += 1;
+      const body = new ReadableStream({
+        cancel: () => {
+          open -= 1;
+        },
+      });
+      return new Response(body, { status: 500 });
+    };
+    expect(await providerCheck(respond)).toContain("HTTP 500");
+    expect(open).toBe(0);
   });
 
   test("redaction covers passwords with unescaped delimiters", () => {
