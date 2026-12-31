@@ -1706,6 +1706,19 @@ describe("env isolation, model tiers, URL/header hygiene, and golden fixtures", 
     ).toContain("ANTHROPIC_BASE_URL=https://proxy.example/provider\n");
   });
 
+  test("only the relay is asked for auto mode's check, unless the user decided", () => {
+    const serverOf = (parent: NodeJS.ProcessEnv, checksActions?: boolean) =>
+      buildChildEnv(parent, { baseUrl: "https://x.example", token: "t", model: null, platform: "linux", checksActions })
+        .CLAUDE_CODE_AUTO_MODE_SERVER;
+    expect(serverOf({}, true)).toBe("1");
+    expect(serverOf({}, false)).toBe("0");
+    expect(serverOf({})).toBe("0");
+    expect(serverOf({ CLAUDE_CODE_AUTO_MODE_SERVER: "0" }, true)).toBe("0");
+    const dryRun = { tokenSource: "env:X", baseUrl: "https://x.example", model: null, claudeArgs: [] };
+    expect(formatDryRun({ ...dryRun, relayNote: true })).toContain("\nCLAUDE_CODE_AUTO_MODE_SERVER=1\n");
+    expect(formatDryRun(dryRun)).toContain("\nCLAUDE_CODE_AUTO_MODE_SERVER=0\n");
+  });
+
   test("resolveClaudeSecureStorageDir isolates POSIX/Windows paths and respects caller override", () => {
     expect(resolveClaudeSecureStorageDir({}, "darwin", "/Users/alice")).toBe(
       "/Users/alice/.local/state/ccmd/claude-secure-storage",

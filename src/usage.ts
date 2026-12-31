@@ -104,8 +104,14 @@ Environment & Host Isolation (Claude Code):
                           CLAUDE_SECURESTORAGE_CONFIG_DIR (isolating active
                           Claude logins unless set by caller); disables
                           claude.ai MCP servers & feedback/error reporting,
-                          sets CLAUDE_CODE_AUTO_MODE_SERVER=0 (if unset), and
-                          unsets 39 competing env vars.
+                          and unsets 39 competing env vars.
+  Auto mode               Claude Code has the server check actions before they
+                          run. Command Code does not, so the relay asks a model:
+                          Haiku in sessions with a Claude model, otherwise the
+                          model you use, or CLAUDE_CODE_AUTO_MODE_MODEL if set.
+                          Sets CLAUDE_CODE_AUTO_MODE_SERVER=1 (if unset). Without
+                          the relay it is 0: Claude Code's own check, which ends
+                          on February 16, 2027.
   Plan                    When your plan lacks some models, sets the unset ones
                           of ANTHROPIC_DEFAULT_{OPUS,FABLE,SONNET,HAIKU}_MODEL to
                           the closest model it includes, so that aliases work.
@@ -123,6 +129,9 @@ Environment & Host Isolation (Claude Code):
                           relay, and on Windows.
   Background sessions     Off (CLAUDE_CODE_DISABLE_AGENT_VIEW=1 unless you set it):
                           they outlive ccmd and may run on your Claude login.
+  Updates                 Asks npm for the latest version once a day, and says at
+                          your next launch if there is a newer one. Off with
+                          CCMD_NO_UPDATE_CHECK=1 or NO_UPDATE_NOTIFIER.
 
 Secret Resolution Order:
   1. COMMAND_CODE_TOKEN, COMMAND_CODE_API_KEY, COMMANDCODE_API_KEY, or
