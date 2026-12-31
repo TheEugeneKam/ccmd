@@ -61,7 +61,8 @@ const lookup = async (responses: Responses, baseUrl = BASE_URL, lookUp = lookupP
 describe("lookupPlanOrLast", () => {
   const TOO_OFTEN = { "/v1/billing/subscriptions": 429, "/v1/billing/credits": 429 };
   const lockedAfter = async (name: string, ...answers: Responses[]) => {
-    const env = { XDG_STATE_HOME: path.join(TMP_DIR, name) };
+    const dir = path.join(TMP_DIR, name);
+    const env = { XDG_STATE_HOME: dir, LOCALAPPDATA: dir };
     let last: Awaited<ReturnType<typeof lookupPlan>> | null = null;
     for (const answer of answers) {
       last = (await lookup(answer, BASE_URL, lookupPlanOrLast, env)).result;
